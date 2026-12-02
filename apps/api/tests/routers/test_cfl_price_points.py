@@ -403,6 +403,47 @@ def test_identity_rules(api, db_session, fjl_tenant_id):
     api.history(expect=400, tenant="WM")
 
 
+def test_real_app_puts_both_routes_behind_the_protected_chain(db_session, monkeypatch):
+    """main.py's router-level gates, which the bare test app above leaves out.
+
+    Through the REAL app, both routes must run the forced-password-change gate
+    and the MFA-enrollment gate (`_protected`) before the handler: a caller who
+    must change their password is refused, and with MFA enforced the caller is
+    looked up (an unknown one is 401). No JWT, no real user, nothing written;
+    moving the routes onto an unprotected router fails this test.
+    """
+    from app.core.config import settings
+    from app.core.database import get_db
+    from app.core.deps import get_current_user
+    from app.main import app as real_app
+
+    caller = {"sub": str(uuid.uuid4()), "tenant_slug": "fjl", "roles": ["TENANT_ADMIN"],
+              "token_type": "access", "must_change_password": True}
+    monkeypatch.setattr(real_app, "dependency_overrides", {
+        get_current_user: lambda: caller,
+        get_db: lambda: db_session,
+        get_tenant_db: lambda: db_session,
+    })
+    client = TestClient(real_app)
+    requests = {
+        POINTS: {"routes": ROUTE, "cap_date": CAP_DATE.isoformat()},
+        HISTORY: {"origin": PORT_A, "destination": PORT_B, "airline": "Color Line",
+                  "dep_date": DEP_DATE.isoformat()},
+    }
+
+    monkeypatch.setattr(settings, "mfa_enforced", False)
+    for path, params in requests.items():
+        resp = client.get(path, params=params)
+        assert resp.status_code == 403, (path, resp.text)
+        assert resp.json()["detail"]["code"] == "PASSWORD_CHANGE_REQUIRED"
+
+    caller["must_change_password"] = False
+    monkeypatch.setattr(settings, "mfa_enforced", True)
+    for path, params in requests.items():
+        resp = client.get(path, params=params)
+        assert (resp.status_code, resp.json()["detail"]) == (401, "User not found"), path
+
+
 # ── Filters ──────────────────────────────────────────────────────────────────
 
 def test_filters_scope_the_points(api, db_session, fjl_tenant_id):
