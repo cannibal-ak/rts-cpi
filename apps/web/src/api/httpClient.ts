@@ -2,7 +2,7 @@
  * HTTP-based API client — talks to the real FastAPI backend.
  * Uses JWT Bearer tokens for authentication (Phase 2).
  */
-import type { CpiApiClient, SnapshotQuery, JobQuery, ChartFormDataKeyResponse, DashboardChartsResponse, DashboardDateFilter, DashboardFilterConfigResponse, DashboardFilterSelections, DashboardPermalinkResponse, DashboardTabsResponse, KpiKey, KpiSummaryResponse, KpiDetailResponse, PriceHistoryQuery, PriceHistoryResponse, PricePointsQuery, PricePointsResponse } from './client';
+import type { CpiApiClient, SnapshotQuery, JobQuery, ChartFormDataKeyResponse, DashboardChartsResponse, DashboardDateFilter, DashboardFilterConfigResponse, DashboardFilterSelections, DashboardPermalinkResponse, DashboardTabsResponse, KpiKey, KpiSummaryResponse, KpiDetailResponse, PriceHistoryQuery, PriceHistoryResponse, PricePointsQuery, PricePointsResponse, CflPricePointsQuery, CflPricePointsResponse, CflPriceHistoryQuery } from './client';
 import type {
   Paginated, AirlineSnapshot, VelocitySnapshot, CflSnapshot, FilterMetadata,
   AlertRule, AlertEvent, AlertSummary, AlertPreset, AlertPresetUpdate,
@@ -407,6 +407,10 @@ export const httpClient: CpiApiClient = {
       get<FilterMetadata[]>('/api/v1/cfl/filter-metadata', tenant ? { tenant } : undefined),
     exportSnapshots: (q?: Record<string, string>) =>
       download('/api/v1/cfl/export', q),
+    listCflPricePoints: (q: CflPricePointsQuery, opts?: RequestOptions) =>
+      get<CflPricePointsResponse>('/api/v1/cfl/price-points', q as Record<string, string | number | undefined>, opts),
+    getCflPriceHistory: (q: CflPriceHistoryQuery, opts?: RequestOptions) =>
+      get<PriceHistoryResponse>('/api/v1/cfl/price-points/history', q as Record<string, string | number | undefined>, opts),
   },
   ingestion: {
     listJobs: (q?: JobQuery) =>

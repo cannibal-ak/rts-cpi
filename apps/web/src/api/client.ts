@@ -371,6 +371,77 @@ export interface PriceHistoryQuery {
 }
 
 
+// ── Ferry price points (FJL Latest Prices) ──
+// The same one-object-per-observed-fare shape as PricePoint, served by
+// /api/v1/cfl/price-points from vw_cfl_fjl_fares. The airline field names are
+// kept so the chart code is shared, with ferry meanings: `airline` is the
+// OPERATOR ("Fjord Line"), `market`/`origin`/`destination` are PORT names
+// ("Kristiansand-Hirtshals"), `equip_code` is the ship and `ff_code` the
+// product. Airline-only fields (flt_num, stops, via, bkg_class) come back null.
+//
+// Every point of one response is in ONE currency — the one asked for. FJL
+// fares are per-currency rows (one per point of sale: Norwegian site NOK,
+// Danish site DKK, German site EUR), never FX-converted, so a currency is part
+// of the question, not a display setting.
+export interface CflPricePoint extends PricePoint {
+  /** Vessel name, e.g. "SuperSpeed 1" (also in equip_code). */
+  ship?: string | null;
+  /** Product family, e.g. "EC" or "Standard" (also in ff_code). */
+  product?: string | null;
+  /** The fare split — passenger, vehicle and cabin parts of tot_fare. All
+   *  zero on some cruise rows, which publish only the total. */
+  pax_fare?: number | null;
+  veh_fare?: number | null;
+  cab_fare?: number | null;
+  num_pax?: number | null;
+  veh_size?: string | null;
+  cabin_desc?: string | null;
+  /** Point of sale the fare was read from: 'NO' | 'DK' | 'DE'. */
+  pos_market?: string | null;
+}
+
+export interface CflPricePointsResponse extends Omit<PricePointsResponse, 'points'> {
+  points: CflPricePoint[];
+}
+
+export interface CflPricePointsQuery {
+  /** Comma-separated PORT-PORT pairs, e.g. "Kristiansand-Hirtshals". */
+  routes?: string;
+  origin?: string;
+  destination?: string;
+  tenant?: string;
+  /** 'NOK' | 'DKK' | 'EUR'. The server defaults to NOK; callers always send it. */
+  currency?: string;
+  cap_date?: string;
+  /** Comma-separated operator names. */
+  airlines?: string;
+  dep_from?: string;
+  dep_to?: string;
+  /** 'OW' | 'RT' | 'CRUISE'. */
+  trip_type?: string;
+  /** Comma-separated integers. */
+  days_left?: string;
+  /** Accepted for parity with the airline endpoint and ignored: ferries have
+   *  no sold-out / not-on-sale markers (no_fare_days is always []). */
+  include_availability?: number;
+  [key: string]: string | number | undefined;
+}
+
+export interface CflPriceHistoryQuery {
+  origin: string;
+  destination: string;
+  /** Operator name. */
+  airline: string;
+  dep_date: string;
+  /** "HH:MM". A sailing is route + operator + date + time + currency. */
+  dep_time?: string;
+  trip_type?: string;
+  currency?: string;
+  tenant?: string;
+  [key: string]: string | number | undefined;
+}
+
+
 // ── Client interface ────────────────────────
 export interface CpiApiClient {
   // Airline (tenant-aware: pass tenant='JY' or 'PW')
@@ -393,6 +464,10 @@ export interface CpiApiClient {
     listSnapshots(q?: SnapshotQuery, opts?: RequestOptions): Promise<Paginated<CflSnapshot>>;
     getFilterMetadata(tenant?: string): Promise<FilterMetadata[]>;
     exportSnapshots(q?: Record<string, string>): Promise<void>;
+    // Ferry Latest Prices — the cfl twins of airline.listPricePoints and
+    // airline.getPriceHistory, always scoped to one currency.
+    listCflPricePoints(q: CflPricePointsQuery, opts?: RequestOptions): Promise<CflPricePointsResponse>;
+    getCflPriceHistory(q: CflPriceHistoryQuery, opts?: RequestOptions): Promise<PriceHistoryResponse>;
   };
   // Alerts
   alerts: {
