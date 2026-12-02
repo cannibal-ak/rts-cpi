@@ -932,12 +932,13 @@ export default function LatestPricesPanel({
           <Box sx={{ position: 'absolute', inset: 0, overflowY: 'auto' }}>
             <EmptyState
               title="No fares match the current filters"
-              // Ferry: the currency is a filter too, and the likeliest one to
-              // blame — each is a different point of sale, and every cruise
-              // is sold in a single currency, so "widen the filters" alone
-              // would send the user looking in the wrong place.
+              // Ferry: the capture date and the currency are the likeliest
+              // culprits — most routes appear only in some captures (the
+              // Monday files), each currency is a different point of sale and
+              // every cruise is sold in a single currency, so "widen the
+              // filters" alone would send the user looking in the wrong place.
               description={isFerry
-                ? `Nothing was observed for these routes in ${ferryCurrency} on the selected capture date, or the other filters have excluded everything. Each currency is a different point of sale and some routes — the cruises — are sold in one currency only, so try another currency or widen the filters.`
+                ? `Nothing was observed for these routes in ${ferryCurrency} on the selected capture date, or the other filters have excluded everything. Some routes are only captured on certain days, and each currency is a different point of sale — the cruises are sold in one currency only. Try another capture date or currency, or widen the filters.`
                 : 'Nothing was observed for these routes on the selected capture date, or the other filters have excluded everything. Try widening them.'}
             />
           </Box>
