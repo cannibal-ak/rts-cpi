@@ -2,13 +2,32 @@ import { useEffect, useState, type PointerEvent } from 'react';
 import {
   Box, Typography, IconButton, Collapse, Tooltip, CircularProgress,
 } from '@mui/material';
-import { Close, ExpandLess, ExpandMore, ShowChart, FlightTakeoff, DragIndicator } from '@mui/icons-material';
-import { api } from '../../../api';
-import type { PricePoint, PriceHistoryPoint } from '../../../api/client';
 import {
-  formatClock, formatDeparture, formatDuration, formatSeen, PRICE_CARD_WIDTH,
+  Close, ExpandLess, ExpandMore, ShowChart, FlightTakeoff, DirectionsBoat, DragIndicator,
+} from '@mui/icons-material';
+import { api } from '../../../api';
+import type {
+  CflPricePoint, PricePoint, PriceHistoryPoint, PriceHistoryResponse,
+} from '../../../api/client';
+import {
+  formatArrival, formatClock, formatDeparture, formatDuration, formatSeen, PRICE_CARD_WIDTH,
 } from './priceChartTheme';
 import { useBrandedChrome } from '../tenantChrome';
+
+/** See LatestPricesPanel: the cfl endpoints serve one tenant, named explicitly. */
+const CFL_TENANT = 'FJL';
+
+/** Trip types as a ferry passenger would say them. */
+const FERRY_TRIP_LABELS: Record<string, string> = { OW: 'One way', RT: 'Return', CRUISE: 'Cruise' };
+
+/** A fare-split field as a number, or null. Tolerates decimal strings — a
+ *  Pydantic Decimal serialises as one — so a schema choice upstream cannot
+ *  blank the split. */
+function toAmount(value: unknown): number | null {
+  if (value === null || value === undefined || value === '') return null;
+  const n = typeof value === 'number' ? value : Number(value);
+  return Number.isFinite(n) ? n : null;
+}
 
 /** Pointer handlers the header wears when the card can be dragged by it. */
 export interface DragHandleProps {
@@ -28,6 +47,13 @@ interface PriceDetailCardProps {
   onClose: () => void;
   /** Makes the header a drag handle. The parent owns where the card sits. */
   dragHandle?: DragHandleProps;
+  /**
+   * Set only for a cruise/ferry tenant (FJL): the point came from the cfl
+   * endpoint in this currency, so the card speaks ferry (operator, ship,
+   * crossing time, fare split) and reads its history from the cfl endpoint.
+   * Omitted, the card is the airline card, unchanged.
+   */
+  ferryCurrency?: string;
 }
 
 /** One label/value line. Values that are absent render an em-dash, never a zero. */
@@ -78,13 +104,18 @@ function money(value: number): string {
  * for canvases and resize observers to draw a dozen points. A polyline is
  * enough for a trend read; the numbers beneath it carry the precision.
  */
-function Sparkline({ points, color }: { points: PriceHistoryPoint[]; color: string }) {
+function Sparkline({ points, color, noun = 'flight' }: {
+  points: PriceHistoryPoint[];
+  color: string;
+  /** What one priced departure is called: 'flight', or 'sailing' for a ferry. */
+  noun?: string;
+}) {
   if (points.length < 2) {
     return (
       <Typography sx={{ fontSize: 11, color: 'text.secondary', px: 1, py: 0.5 }}>
         {points.length === 1
-          ? 'Only one capture holds this flight — no trend to draw yet.'
-          : 'No earlier captures hold this flight.'}
+          ? `Only one capture holds this ${noun} — no trend to draw yet.`
+          : `No earlier captures hold this ${noun}.`}
       </Typography>
     );
   }
@@ -142,6 +173,84 @@ function Sparkline({ points, color }: { points: PriceHistoryPoint[]; color: stri
 }
 
 /**
+ * The ferry card's detail rows — the counterpart of the airline rows, in a
+ * ferry passenger's words. No flight number and no stops: a sailing has
+ * neither.
+ */
+function FerryRows({ point }: { point: CflPricePoint }) {
+  const ship = point.ship ?? point.equip_code ?? '';
+  const product = point.product ?? point.ff_code ?? '';
+  // 'none' is the feed's word for "no cabin in this fare" (seat / deck fares).
+  const cabin = point.cabin_desc || point.cab_name
+    || (point.cab_code && point.cab_code !== 'none' ? point.cab_code : '');
+  const trip = point.trip_type ? FERRY_TRIP_LABELS[point.trip_type] ?? point.trip_type : '';
+  return (
+    <>
+      <DetailRow label="Departure" value={formatDeparture(point.dep_date, point.dep_time)} tint />
+      {/* "+1" when an overnight sailing arrives the next day. */}
+      <DetailRow label="Arrival" value={formatArrival(point.dep_time, point.duration_min, point.arr_time)} />
+      <DetailRow label="Crossing time" value={formatDuration(point.duration_min)} tint />
+      <DetailRow label="Ship" value={ship} />
+      <DetailRow label="Product" value={product} tint />
+      <DetailRow label="Cabin" value={cabin} />
+      <DetailRow label="Trip" value={trip} tint />
+      {point.veh_size && <DetailRow label="Vehicle size" value={point.veh_size} />}
+      {point.num_pax != null && (
+        <DetailRow label="Passengers" value={String(point.num_pax)} tint={!!point.veh_size} />
+      )}
+    </>
+  );
+}
+
+/**
+ * The ferry price split — Passenger · Vehicle · Cabin parts of the total, as
+ * the operator publishes them. Some fares (cruise packages) publish only the
+ * total, with every part zero; saying so beats three rows of 0.00 that do not
+ * add up to it.
+ *
+ * pax_fare is the price PER PASSENGER, not the passengers' share of the
+ * total: on dev, every priced row with num_pax = 2 (Fjord Line's overnight
+ * crossings, Color Line's cruises) reconciles as 2 × pax + vehicle + cabin =
+ * total and none as pax + vehicle + cabin. So a multi-passenger fare shows
+ * its count, "2 × 350.00", and the rows visibly add up. Where even that does
+ * not reconcile (Go Nordic's cruises publish a cabin part only), the card
+ * says so instead of implying the parts are the whole fare.
+ */
+function FerrySplit({ point }: { point: CflPricePoint }) {
+  const pax = toAmount(point.pax_fare);
+  const veh = toAmount(point.veh_fare);
+  const cab = toAmount(point.cab_fare);
+  if (![pax, veh, cab].some(v => v !== null && v !== 0)) {
+    return (
+      <Typography sx={{ fontSize: 10.5, color: 'text.secondary', px: 1, py: 0.15 }}>
+        No passenger / vehicle / cabin split published for this fare.
+      </Typography>
+    );
+  }
+  const paxCount = point.num_pax != null && point.num_pax > 1 ? point.num_pax : 1;
+  const parts = paxCount * (pax ?? 0) + (veh ?? 0) + (cab ?? 0);
+  // Taxes are 0 throughout this feed; either reading of them reconciles.
+  const reconciles = [point.tot_fare, point.tot_fare - point.tax]
+    .some(total => Math.abs(parts - total) < 0.005);
+  return (
+    <>
+      <DetailRow
+        label={paxCount > 1 ? 'Passengers' : 'Passenger'}
+        value={pax === null ? '' : paxCount > 1 ? `${paxCount} × ${money(pax)}` : money(pax)}
+      />
+      <DetailRow label="Vehicle" value={veh === null ? '' : money(veh)} tint />
+      <DetailRow label="Cabin" value={cab === null ? '' : money(cab)} />
+      {point.tax > 0 && <DetailRow label="Tax" value={money(point.tax)} tint />}
+      {!reconciles && (
+        <Typography sx={{ fontSize: 10, color: 'text.secondary', px: 1, py: 0.15 }}>
+          The published parts do not add up to the total for this fare.
+        </Typography>
+      )}
+    </>
+  );
+}
+
+/**
  * The full detail behind one plotted fare.
  *
  * Cards are pinned by clicking a point and stay open until dismissed, so
@@ -150,9 +259,10 @@ function Sparkline({ points, color }: { points: PriceHistoryPoint[]; color: stri
  * only the fare history is fetched, and only when asked for.
  */
 export default function PriceDetailCard({
-  point, color, currency, showMarket, onClose, dragHandle,
+  point, color, currency, showMarket, onClose, dragHandle, ferryCurrency,
 }: PriceDetailCardProps) {
   const { brandInk } = useBrandedChrome();
+  const isFerry = ferryCurrency !== undefined;
 
   const [expanded, setExpanded] = useState(true);
   const [showHistory, setShowHistory] = useState(false);
@@ -160,12 +270,36 @@ export default function PriceDetailCard({
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historyError, setHistoryError] = useState<string | null>(null);
 
+  // Ferry only: the in-flight flag is neither a guard nor a trigger here. As
+  // one, it re-ran this effect the moment the effect itself set it true, and
+  // that re-run's cleanup cancelled the request just started — the history
+  // never landed and the spinner stayed up for good (reproduced against
+  // react-dom 18). The airline path keeps its original guard and trigger set
+  // untouched, so WM/DA/5L/JY/PW behave exactly as before; that same
+  // pre-existing defect on their side is reported for the owner to approve
+  // rather than changed under invariant 2.
+  const loadingTrigger = isFerry ? false : historyLoading;
+
   useEffect(() => {
-    if (!showHistory || history !== null || historyLoading) return;
+    if (!showHistory || history !== null || (!isFerry && historyLoading)) return;
     let cancelled = false;
     setHistoryLoading(true);
     setHistoryError(null);
-    api.airline
+    // A ferry sailing has no flight number: it is route + operator + date +
+    // departure time, inside ONE currency — the row's own, which is the
+    // selected one (a currency change refetches and closes every card).
+    const request: Promise<PriceHistoryResponse> = isFerry
+      ? api.cfl.getCflPriceHistory({
+        tenant: CFL_TENANT,
+        origin: point.origin,
+        destination: point.destination,
+        airline: point.airline,
+        dep_date: point.dep_date,
+        ...(point.dep_time ? { dep_time: formatClock(point.dep_time) } : {}),
+        ...(point.trip_type ? { trip_type: point.trip_type } : {}),
+        currency: point.curr ?? ferryCurrency,
+      })
+      : api.airline
       .getPriceHistory({
         origin: point.origin,
         destination: point.destination,
@@ -175,7 +309,8 @@ export default function PriceDetailCard({
         // Scope to the pinned point's itinerary type: on a tenant with both
         // OW and RT rows (5L) the same flight/date carries two fare lines.
         ...(point.trip_type ? { trip_type: point.trip_type } : {}),
-      })
+      });
+    request
       .then(res => { if (!cancelled) setHistory(res.points); })
       .catch(err => {
         if (cancelled) return;
@@ -184,7 +319,10 @@ export default function PriceDetailCard({
       })
       .finally(() => { if (!cancelled) setHistoryLoading(false); });
     return () => { cancelled = true; };
-  }, [showHistory, history, historyLoading, point]);
+    // historyLoading is read only on the airline path, where loadingTrigger
+    // IS historyLoading — the airline dependency values are unchanged.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [showHistory, history, loadingTrigger, point, isFerry, ferryCurrency]);
 
   // Surcharges are folded into one line so Base + Tax + Surcharges always
   // reconciles to Total. Splitting YQ and YR out would be four rows that
@@ -237,7 +375,7 @@ export default function PriceDetailCard({
         }}
       >
         {dragHandle && <DragIndicator sx={{ fontSize: 14, color: 'text.disabled', ml: -0.5, mr: -0.25 }} />}
-        <FlightTakeoff sx={{ fontSize: 14, color }} />
+        {isFerry ? <DirectionsBoat sx={{ fontSize: 14, color }} /> : <FlightTakeoff sx={{ fontSize: 14, color }} />}
         {/* The host carrier's code wears its series colour (brand red);
             competitor codes stay theme ink. */}
         <Typography
@@ -276,10 +414,13 @@ export default function PriceDetailCard({
           }}
         >
           <Typography sx={{ fontSize: 10.5, fontWeight: 600, color: 'text.secondary', whiteSpace: 'nowrap' }}>
-            Outbound Sector
+            {isFerry ? 'Sailing' : 'Outbound Sector'}
           </Typography>
           <Typography sx={{ fontSize: 12, fontWeight: 600, textAlign: 'right' }}>
-            {point.origin} › {point.destination}
+            {/* A cruise starts and ends in the same port. */}
+            {isFerry && point.origin === point.destination
+              ? `${point.origin} (round trip)`
+              : <>{point.origin} › {point.destination}</>}
             {/* A competitor's own stations can differ from the market it was
                 compared in, so name the market when several are plotted and
                 this card could otherwise be attributed to the wrong line. */}
@@ -291,23 +432,30 @@ export default function PriceDetailCard({
           </Typography>
         </Box>
 
-        <DetailRow label="Departing" value={formatDeparture(point.dep_date, point.dep_time)} tint />
-        <DetailRow label="Arriving" value={formatClock(point.arr_time)} />
-        <DetailRow label="Duration" value={formatDuration(point.duration_min)} tint />
-        <DetailRow label="Flight Number" value={point.flt_num ?? ''} />
-        <DetailRow label="Stops" value={point.via ? `${stopsLabel} via ${point.via}` : stopsLabel} tint />
-        <DetailRow label="Cabin" value={point.cab_name || point.cab_code || ''} />
-        {/* WinAir carries no fare-family code; its branded fare name arrives
-            in the booking-class column instead. Preferring ff_code keeps
-            this correct for tenants that do send one. */}
-        <DetailRow label="Fare Family" value={point.ff_code || point.bkg_class || ''} tint />
-        <DetailRow label="Aircraft" value={point.equip_code ?? ''} />
-        {seatsLabel && <DetailRow label="Seats" value={seatsLabel} tint />}
+        {isFerry ? <FerryRows point={point as CflPricePoint} /> : (
+          <>
+            <DetailRow label="Departing" value={formatDeparture(point.dep_date, point.dep_time)} tint />
+            <DetailRow label="Arriving" value={formatClock(point.arr_time)} />
+            <DetailRow label="Duration" value={formatDuration(point.duration_min)} tint />
+            <DetailRow label="Flight Number" value={point.flt_num ?? ''} />
+            <DetailRow label="Stops" value={point.via ? `${stopsLabel} via ${point.via}` : stopsLabel} tint />
+            <DetailRow label="Cabin" value={point.cab_name || point.cab_code || ''} />
+            {/* WinAir carries no fare-family code; its branded fare name arrives
+                in the booking-class column instead. Preferring ff_code keeps
+                this correct for tenants that do send one. */}
+            <DetailRow label="Fare Family" value={point.ff_code || point.bkg_class || ''} tint />
+            <DetailRow label="Aircraft" value={point.equip_code ?? ''} />
+            {seatsLabel && <DetailRow label="Seats" value={seatsLabel} tint />}
+          </>
+        )}
 
         {/* Price block */}
         <Box sx={{ borderTop: 1, borderColor: 'divider', mt: 0.25, pt: 0.25 }}>
           <Typography sx={{ fontSize: 10.5, fontWeight: 600, color: 'text.secondary', px: 1 }}>
-            Outbound Price {(point.curr || currency) && `(${point.curr || currency})`}
+            {/* Ferry: the row's own currency, which is the one selected. The
+                space rides inside the label so the airline line keeps its
+                exact text nodes ("Outbound Price ", "(USD)"). */}
+            {isFerry ? 'Price ' : 'Outbound Price '}{(point.curr || currency) && `(${point.curr || currency})`}
           </Typography>
           <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', px: 1 }}>
             <Typography sx={{ fontSize: 10.5, color: 'text.secondary' }}>Total</Typography>
@@ -315,9 +463,13 @@ export default function PriceDetailCard({
               {money(point.tot_fare)}
             </Typography>
           </Box>
-          <DetailRow label="Base" value={money(point.base_fare)} />
-          <DetailRow label="Tax" value={money(point.tax)} tint />
-          {surcharges > 0 && <DetailRow label="Surcharges" value={money(surcharges)} />}
+          {isFerry ? <FerrySplit point={point as CflPricePoint} /> : (
+            <>
+              <DetailRow label="Base" value={money(point.base_fare)} />
+              <DetailRow label="Tax" value={money(point.tax)} tint />
+              {surcharges > 0 && <DetailRow label="Surcharges" value={money(surcharges)} />}
+            </>
+          )}
         </Box>
 
         {/* Footer — provenance and the history toggle */}
@@ -334,7 +486,7 @@ export default function PriceDetailCard({
         >
           <Typography sx={{ fontSize: 10, color: 'text.secondary', flexGrow: 1 }}>
             Seen: {formatSeen(point.cap_date)}
-            {point.dbd !== null && ` (${point.dbd} DBD)`}
+            {point.dbd !== null && (isFerry ? ` (${point.dbd} days left)` : ` (${point.dbd} DBD)`)}
           </Typography>
           <Tooltip title={showHistory ? 'Hide fare history' : 'Show fare history'}>
             <IconButton
@@ -359,7 +511,9 @@ export default function PriceDetailCard({
               {historyError}
             </Typography>
           )}
-          {history && !historyLoading && <Sparkline points={history} color={color} />}
+          {history && !historyLoading && (
+            <Sparkline points={history} color={color} noun={isFerry ? 'sailing' : 'flight'} />
+          )}
         </Collapse>
       </Collapse>
     </Box>

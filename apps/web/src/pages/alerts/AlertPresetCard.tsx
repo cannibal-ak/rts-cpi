@@ -23,7 +23,10 @@ import DeleteOutline from '@mui/icons-material/DeleteOutline';
 import EditOutlined from '@mui/icons-material/EditOutlined';
 
 import { useTenantChrome } from '../../components/dashboard/tenantChrome';
+import { useSession } from '../../context/SessionContext';
 import { accentColor } from '../../alerts/alertTheme';
+import { isFerryAlertsSession } from '../../alerts/alertsAccess';
+import { routesCurrencyLabel } from '../../alerts/formatAlert';
 import TunableField, { parseNumberInput } from './TunableField';
 import type { AlertPreset, AlertTunable } from '../../types';
 
@@ -47,6 +50,8 @@ export default function AlertPresetCard({ preset, onSave, onError, onDelete }: P
   const theme = useTheme();
   const chrome = useTenantChrome();
   const accent = accentColor(chrome, theme);
+  const { session } = useSession();
+  const ferry = isFerryAlertsSession(session);
 
   const [active, setActive] = useState(preset.is_active);
   const [name, setName] = useState(preset.name);
@@ -132,6 +137,13 @@ export default function AlertPresetCard({ preset, onSave, onError, onDelete }: P
 
   const blocked = preset.missing_requirements.length > 0 && !active;
   const isInstance = !preset.is_preset;
+  // Ferry money fields follow the routes being picked — a price line is one
+  // amount in one currency — so the unit updates before the save lands.
+  // Undefined for airline tenants, whose fields render exactly as before.
+  const routeCurrency = ferry
+    ? routesCurrencyLabel(condition.routes,
+                          preset.tunables.find(t => t.key === 'routes')?.options)
+    : undefined;
 
   return (
     <Card variant="outlined">
@@ -236,6 +248,7 @@ export default function AlertPresetCard({ preset, onSave, onError, onDelete }: P
                 disabled={!active && !preset.missing_requirements.includes(t.key)}
                 error={fieldError[t.key]}
                 onChange={setField}
+                routeCurrency={routeCurrency}
               />
             ))}
           </Stack>

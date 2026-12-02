@@ -43,6 +43,40 @@ export function stopsLabel(n?: number | null): string {
   return n === 0 ? 'nonstop' : `${n} stop${n === 1 ? '' : 's'}`;
 }
 
+/**
+ * A ferry (FJL) alert. The evaluator marks every ferry payload with
+ * `source_kind: 'cfl'`; airline payloads never carry the key, so this is false
+ * for every airline event and their detail line is exactly what it was.
+ */
+export function isFerryAlert(event: AlertEvent): boolean {
+  return event.payload?.source_kind === 'cfl';
+}
+
+/** The currency a ferry route-market label carries:
+ *  "Kristiansand-Hirtshals (NOK)" -> "NOK"; null for any other string. */
+export function routeCurrency(route: unknown): string | null {
+  if (typeof route !== 'string') return null;
+  const m = /^.+-.+ \(([A-Z]{3})\)$/.exec(route);
+  return m ? m[1] : null;
+}
+
+/**
+ * The unit a ferry rule's money fields are in, from the route-markets picked:
+ * "NOK" when they share one currency (the only state the server accepts for a
+ * price line); "DKK/NOK" when they mix (the save is refused, and the label
+ * already shows why); with nothing picked, every currency the tenant's routes
+ * span — `options` — since each route is then judged in its own. Null when
+ * neither says anything, which leaves the server's unit in place.
+ */
+export function routesCurrencyLabel(routes: unknown, options?: string[] | null): string | null {
+  const picked = Array.isArray(routes) ? routes : [];
+  const source: unknown[] = picked.length > 0 ? picked : (options ?? []);
+  const found = Array.from(new Set(
+    source.map(routeCurrency).filter((c): c is string => c !== null),
+  )).sort();
+  return found.length > 0 ? found.join('/') : null;
+}
+
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
                 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
@@ -114,6 +148,10 @@ export function gapDatesFull(dates?: string[]): string {
 export function detailParts(event: AlertEvent): string[] {
   const p: AlertPayload = event.payload ?? {};
   const parts: string[] = [];
+  // Ferry wording: sailing days, and no stops line (a ferry feed has no stop
+  // counts, so FJL never runs that rule). Airline events take every branch
+  // below exactly as before.
+  const ferry = isFerryAlert(event);
 
   if (p.route) parts.push(p.route);
   if (p.competitor) parts.push(p.competitor);
@@ -140,10 +178,10 @@ export function detailParts(event: AlertEvent): string[] {
 
   // stops_disadvantage. Ours first, theirs second — the same order the position
   // rule's "rank 2 of 3" reads in.
-  if (p.own_stops !== undefined && p.best_comp_stops !== undefined) {
+  if (!ferry && p.own_stops !== undefined && p.best_comp_stops !== undefined) {
     parts.push(`ours ${stopsLabel(p.own_stops)}, best ${stopsLabel(p.best_comp_stops)}`);
   }
-  if (p.days_behind !== undefined && p.days_comparable !== undefined) {
+  if (!ferry && p.days_behind !== undefined && p.days_comparable !== undefined) {
     parts.push(`on ${p.days_behind} of ${p.days_comparable} days`);
   }
 
@@ -151,7 +189,7 @@ export function detailParts(event: AlertEvent): string[] {
   // 3 of 3 is barely any data. The date list is FOLDED, never listed — the
   // compact popover row is nowrap, so raw dates push the route off the end.
   if (p.gap_days !== undefined && p.days_observed !== undefined) {
-    parts.push(`${p.gap_days} of ${p.days_observed} departure days`);
+    parts.push(`${p.gap_days} of ${p.days_observed} ${ferry ? 'sailing' : 'departure'} days`);
     const dates = gapDatesLabel(p.gap_dates);
     if (dates) parts.push(dates);
   }

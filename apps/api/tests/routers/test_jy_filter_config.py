@@ -84,8 +84,14 @@ def test_jy_registry_hides_exactly_four_columns():
 
 def test_jy_hidden_set_lowercased_and_absent_key_is_empty():
     assert ss._hidden_filter_columns(ss.DASHBOARDS["1"]) == HIDDEN
-    # Dashboards without the key (FJL here) keep every filter — absent == set().
-    assert ss._hidden_filter_columns(ss.DASHBOARDS["3"]) == set()
+    # Dashboards without the key (ALT here) keep every filter — absent == set().
+    assert "hidden_filter_columns" not in ss.DASHBOARDS["4"]
+    assert ss._hidden_filter_columns(ss.DASHBOARDS["4"]) == set()
+    # FJL (registry "3" -> Superset dashboard 10, WinAir layout since 2026-12)
+    # hides WinAir's canonical five, keeping Route (O&D), Days Left, Trip Type.
+    assert ss._hidden_filter_columns(ss.DASHBOARDS["3"]) == {
+        "airline", "dtd_bucket", "price_status", "recommendation", "lowest_competitor",
+    }
 
 
 def test_jy_hidden_set_names_no_wm_only_columns():

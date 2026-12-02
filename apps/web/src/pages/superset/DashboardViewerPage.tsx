@@ -3,13 +3,15 @@ import { useParams, useNavigate, useSearchParams } from 'react-router-dom';
 import {
   Box, Paper, IconButton, Typography, Fade, Chip, Tooltip,
   ToggleButton, ToggleButtonGroup, useMediaQuery,
-  FormControl, Select, MenuItem,
+  FormControl, Select, MenuItem, Menu,
 } from '@mui/material';
 import {
   ArrowBack, Flight, DirectionsBoat, CalendarMonth, Refresh,
   Dashboard as DashboardIcon, BarChart as BarChartIcon,
+  ExpandMore, Payments,
 } from '@mui/icons-material';
 import { keyframes } from '@mui/system';
+import { darken } from '@mui/material/styles';
 import type { Theme } from '@mui/material/styles';
 import { api } from '../../api';
 import type {
@@ -29,10 +31,10 @@ import WinairTopFilterBar from '../../components/dashboard/winair/WinairTopFilte
 import LatestPricesPanel from '../../components/dashboard/winair/LatestPricesPanel';
 import WinairTabBar, { PRICES_TAB, DASHBOARD_TAB } from '../../components/dashboard/winair/WinairTabBar';
 import TimeRangeFilter, {
-  FULL_DEP_RANGE, FULL_DURATION_RANGE, type Range,
+  FULL_DEP_RANGE, FULL_DURATION_RANGE, FULL_FERRY_DURATION_RANGE, type Range,
 } from '../../components/dashboard/winair/PriceChartFilters';
 import {
-  DEP_TIME_MIN, DEP_TIME_MAX, DURATION_MIN, DURATION_MAX,
+  DEP_TIME_MIN, DEP_TIME_MAX, DURATION_MIN, DURATION_MAX, FERRY_DURATION_MAX,
 } from '../../components/dashboard/winair/priceChartTheme';
 
 /**
@@ -105,6 +107,108 @@ const FJL_CURRENCY_SYMBOL: Record<'NOK' | 'EUR' | 'DKK', string> = {
   NOK: 'kr', EUR: '€', DKK: 'kr',
 };
 
+// Tenants whose dashboard shows the CPI-rendered KPI tile row. FJL left it on
+// 2026-12-02 when it joined the WinAir family (decision D4: tiles hidden).
+// Adding 'FJL' back is the one-line revert — the currency prop on the row
+// still threads FJL's currency.
+const KPI_ROW_TENANTS = ['ALT'];
+
+// FJL's currencies, one per point of sale. Fares are never FX-converted: each
+// is the price on that country's own website, so picking one picks a market.
+const FJL_CURRENCY_OPTIONS: Array<{ code: 'NOK' | 'EUR' | 'DKK'; site: string }> = [
+  { code: 'NOK', site: 'Norwegian site' },
+  { code: 'DKK', site: 'Danish site' },
+  { code: 'EUR', site: 'German site' },
+];
+
+// Latest Prices lands on the one route both operators sail when no route is
+// applied — the only head-to-head comparison in the data. The label is the
+// dataset's own `org || ' → ' || dest`.
+const FJL_DEFAULT_ROUTE = 'Kristiansand → Hirtshals';
+
+const FJL_CURRENCY_MENU_ID = 'cpi-fjl-currency-menu';
+
+/**
+ * FJL's currency scope, as a header chip beside the Cap date chip (decision
+ * D6). Same shape and fill as CapDateChip — filled, clickable, chevron — since
+ * both state what the whole page is scoped to; a menu rather than a popover
+ * because there are only three choices.
+ */
+function FjlCurrencyChip({ value, onChange, compact, accent }: {
+  value: 'NOK' | 'EUR' | 'DKK';
+  onChange: (next: 'NOK' | 'EUR' | 'DKK') => void;
+  /** Drop the "Currency:" prefix when the header row is tight. */
+  compact: boolean;
+  /** Literal brand colour (feeds darken()); omitted, theme primary. */
+  accent?: string;
+}) {
+  const [anchorEl, setAnchorEl] = useState<HTMLElement | null>(null);
+  const open = Boolean(anchorEl);
+  return (
+    <>
+      <Tooltip title="Currency every section and Latest Prices show fares in. Fares are never converted — each currency is the price on that country's own website. Click to change.">
+        {/* span: owns the row spacing, like CapDateChip's. */}
+        <Box component="span" sx={{ ml: 1, display: 'inline-flex' }}>
+          <Chip
+            size="small"
+            color="primary"
+            icon={<Payments sx={{ fontSize: 16 }} />}
+            label={
+              <Box component="span" sx={{ display: 'inline-flex', alignItems: 'center', gap: 0.25 }}>
+                {compact ? value : `Currency: ${value}`}
+                <ExpandMore
+                  sx={{
+                    fontSize: 16,
+                    transition: 'transform 150ms ease',
+                    transform: open ? 'rotate(180deg)' : 'none',
+                  }}
+                />
+              </Box>
+            }
+            clickable
+            onClick={(e) => setAnchorEl(e.currentTarget)}
+            aria-haspopup="menu"
+            aria-expanded={open}
+            aria-controls={open ? FJL_CURRENCY_MENU_ID : undefined}
+            sx={{
+              fontWeight: 500,
+              '& .MuiChip-label': { pr: 0.75 },
+              ...(accent && {
+                bgcolor: accent,
+                color: '#ffffff',
+                '& .MuiChip-icon': { color: '#ffffff' },
+                '&:hover': { bgcolor: darken(accent, 0.2) },
+                '&.Mui-focusVisible': { bgcolor: darken(accent, 0.2) },
+              }),
+            }}
+          />
+        </Box>
+      </Tooltip>
+      <Menu
+        id={FJL_CURRENCY_MENU_ID}
+        anchorEl={anchorEl}
+        open={open}
+        onClose={() => setAnchorEl(null)}
+        anchorOrigin={{ vertical: 'bottom', horizontal: 'left' }}
+        transformOrigin={{ vertical: 'top', horizontal: 'left' }}
+        slotProps={{ paper: { sx: { mt: 1, borderRadius: '12px', border: 1, borderColor: 'divider' } } }}
+      >
+        {FJL_CURRENCY_OPTIONS.map(o => (
+          <MenuItem
+            key={o.code}
+            selected={o.code === value}
+            onClick={() => { setAnchorEl(null); onChange(o.code); }}
+            sx={{ fontSize: 13, gap: 1.5 }}
+          >
+            <Box component="span" sx={{ fontWeight: 600, minWidth: 32 }}>{o.code}</Box>
+            <Box component="span" sx={{ color: 'text.secondary', fontSize: 12 }}>{o.site}</Box>
+          </MenuItem>
+        ))}
+      </Menu>
+    </>
+  );
+}
+
 export default function DashboardViewerPage() {
   const { id } = useParams<{ id: string }>();
   const { session } = useSession();
@@ -126,9 +230,11 @@ export default function DashboardViewerPage() {
   const dateFilterRef = useRef<DashboardDateFilter>(dateFilter);
   useEffect(() => { dateFilterRef.current = dateFilter; }, [dateFilter]);
 
-  // FJL KPIs are computed within a single currency at a time (raw rows span
-  // EUR/DKK/NOK across regional sites). NOK is the default since Fjord Line
-  // is Norwegian. JY/PW have no currency dimension and ignore this state.
+  // FJL is read within a single currency at a time (raw rows span EUR/DKK/NOK
+  // across regional sites, never converted). NOK is the default since Fjord
+  // Line is Norwegian. It scopes the guest token (every Superset section) and
+  // the Latest Prices query alike. Airline tenants have no currency dimension
+  // and ignore this state.
   const [fjlCurrency, setFjlCurrency] = useState<'NOK' | 'EUR' | 'DKK'>('NOK');
   // Kept in a ref so the SDK's fetchGuestToken closure always reads the latest
   // currency (same pattern as dateFilterRef above).
@@ -136,6 +242,8 @@ export default function DashboardViewerPage() {
   useEffect(() => { fjlCurrencyRef.current = fjlCurrency; }, [fjlCurrency]);
 
   const meta = id ? DASHBOARD_META[id] : undefined;
+  // The cruise/ferry tenant. Every FJL-only branch below keys off this.
+  const isFjl = meta?.tenant === 'FJL';
 
   // ── WinAir global filter bar ──
   // WM shows the dashboard's own native filters ABOVE the iframe instead of in
@@ -311,7 +419,20 @@ export default function DashboardViewerPage() {
   // the route changes — "morning departures under two hours" is a question
   // asked of every route the user looks at, not of one.
   const [depTimeRange, setDepTimeRange] = useState<Range>(FULL_DEP_RANGE);
-  const [durationRange, setDurationRange] = useState<Range>(FULL_DURATION_RANGE);
+  // FJL's sailings run past 24h (cruises reach 47h), so its duration axis is
+  // wider than the airline one. Airlines start on — and only ever see — the
+  // airline range, exactly as before.
+  const durationFull: Range = isFjl ? FULL_FERRY_DURATION_RANGE : FULL_DURATION_RANGE;
+  const [durationRange, setDurationRange] = useState<Range>(() => durationFull);
+  // Moving between an FJL and an airline dashboard (the platform admin can)
+  // swaps the axis, and a window from the other one would filter silently.
+  // Keyed on the axis actually changing, so an airline page never sets state.
+  const durationFullRef = useRef(durationFull);
+  useEffect(() => {
+    if (durationFullRef.current === durationFull) return;
+    durationFullRef.current = durationFull;
+    setDurationRange(durationFull);
+  }, [durationFull]);
 
   useEffect(() => {
     if (!id || !isWinair) { setWinairTabs([]); return; }
@@ -521,6 +642,21 @@ export default function DashboardViewerPage() {
     else setRefreshKey(k => k + 1);   // bump → re-embed with new RLS-scoped guest token
   };
 
+  // FJL's currency chip (decision D6). Scopes the guest token — every Superset
+  // section — and the Latest Prices query, which refetches on its own
+  // ferryCurrency prop. Same defer-or-re-embed rule as a date change: while
+  // Latest Prices is showing, the hidden iframe is only marked stale, and the
+  // next Superset section re-embeds in the new currency.
+  const handleFjlCurrencyChange = (next: 'NOK' | 'EUR' | 'DKK') => {
+    if (next === fjlCurrencyRef.current) return;
+    setFjlCurrency(next);
+    // Written now rather than by the effect after render, so an embed that
+    // starts before then still asks for the new currency.
+    fjlCurrencyRef.current = next;
+    if (isWinair && activeTabRef.current === PRICES_TAB) embedStaleRef.current = true;
+    else setRefreshKey(k => k + 1);
+  };
+
   // Effective selection — falls back to the first chart if state hasn't
   // settled yet.  Keeps the right pane non-blank in the brief window between
   // viewMode='chart' and the default-selection effect committing.
@@ -586,18 +722,27 @@ export default function DashboardViewerPage() {
       return joined ? { market: `${joined[1]}-${joined[2]}`, label } : null;
     };
     const notNull = <T,>(v: T | null): v is T => v !== null;
+    // FJL routes are port names ("Kristiansand → Hirtshals"); the arrow split
+    // above already turns them into the cfl endpoint's "Kristiansand-Hirtshals".
+    const routeOptions = (routeFilter?.values ?? []).map(toRoute).filter(notNull);
+    const fjlDefault = isFjl ? routeOptions.findIndex(r => r.label.trim() === FJL_DEFAULT_ROUTE) : -1;
 
     return {
       routes: allValuesOf('route').map(toRoute).filter(notNull).map(r => r.market),
-      fltNums: allValuesOf('flt_num'),
-      stops: toInts(allValuesOf('stops')),
+      // FJL has no Flight Number or Stops filter (decision D3) — and a ferry
+      // has neither — so nothing may reach its query through these.
+      fltNums: isFjl ? [] : allValuesOf('flt_num'),
+      stops: isFjl ? [] : toInts(allValuesOf('stops')),
       daysLeft: toInts(allValuesOf('days_left')),
       tripTypes: allValuesOf('trip_type'),
       // The panel falls back to the first of these when no route is applied,
-      // so Latest Prices opens with a chart instead of an empty box.
-      routeOptions: (routeFilter?.values ?? []).map(toRoute).filter(notNull),
+      // so Latest Prices opens with a chart instead of an empty box. FJL puts
+      // its head-to-head route first when the dashboard offers it.
+      routeOptions: fjlDefault > 0
+        ? [routeOptions[fjlDefault], ...routeOptions.filter((_, i) => i !== fjlDefault)]
+        : routeOptions,
     };
-  }, [filterConfig, appliedFilters]);
+  }, [filterConfig, appliedFilters, isFjl]);
 
   // ── Latest Prices capture date ──
   // The price-points endpoint pins ONE capture day (an equality — a range
@@ -642,7 +787,7 @@ export default function DashboardViewerPage() {
     // while the chart stayed filtered by controls that just reset to look
     // untouched.
     setDepTimeRange(FULL_DEP_RANGE);
-    setDurationRange(FULL_DURATION_RANGE);
+    setDurationRange(durationFull);
     if (!inChartView) { handleWinairReset(); return; }
     setChartPending(m => ({ ...m, [effectiveSliceId!]: {} }));
     setChartApplied(m => ({ ...m, [effectiveSliceId!]: {} }));
@@ -926,6 +1071,17 @@ export default function DashboardViewerPage() {
           />
         )}
 
+        {/* FJL only: the currency every section and Latest Prices are read
+            in, beside the capture date it scopes alongside. */}
+        {isWinair && isFjl && (
+          <FjlCurrencyChip
+            value={fjlCurrency}
+            onChange={handleFjlCurrencyChange}
+            compact={isHeaderTight}
+            accent={SCOPE_ACCENT}
+          />
+        )}
+
         <Box sx={{ flexGrow: 1 }} />
 
         {/* View mode toggle — segmented control. Absent where Chart view is
@@ -1054,13 +1210,17 @@ export default function DashboardViewerPage() {
                 max={DEP_TIME_MAX}
                 onChange={setDepTimeRange}
               />
+              {/* FJL: a ferry crossing time, with a 48h axis — its sailings
+                  carry a measured duration, so no 24h cap is claimed. */}
               <TimeRangeFilter
-                label="Duration"
+                label={isFjl ? 'Crossing Time' : 'Duration'}
                 value={durationRange}
                 min={DURATION_MIN}
-                max={DURATION_MAX}
+                max={isFjl ? FERRY_DURATION_MAX : DURATION_MAX}
                 onChange={setDurationRange}
-                help="Journey time from departure to final arrival. Capped at 24h: arrival is stored without a date, so a journey crossing midnight cannot be told apart from a same-day one."
+                help={isFjl
+                  ? 'Sailing time from departure to arrival, as published for each sailing. Overnight crossings and cruises run past 24 hours, so the range reaches 48h.'
+                  : 'Journey time from departure to final arrival. Capped at 24h: arrival is stored without a date, so a journey crossing midnight cannot be told apart from a same-day one.'}
               />
             </>
           ) : undefined}
@@ -1081,8 +1241,10 @@ export default function DashboardViewerPage() {
         minHeight: 0,
       }}>
         {/* Date filter bar — drives cap_date RLS on every chart in this dashboard.
-            For FJL, a Currency dropdown sits to the right of the date toggle and
-            is threaded into KPIRow so the tiles stay within a single currency. */}
+            The FJL Currency dropdown below is the pre-WinAir FJL layout: since
+            FJL joined the WinAir family (CHROME_BY_TENANT) its currency lives
+            in the header chip instead, and this branch only returns if that
+            row is removed. */}
         {!isWinair && (
         <Box sx={{ mb: 0.5, display: 'flex', alignItems: 'center', gap: 1 }}>
           <DateFilterToggle
@@ -1132,19 +1294,20 @@ export default function DashboardViewerPage() {
         </Box>
         )}
 
-        {/* KPI row — CPI-rendered tiles + click-to-expand detail (SKY + FJL).
-            These replace the Superset big-number tiles so the values and their
-            drill-downs share a single source of truth and respond to the Cap
-            Date picker above. The KPI set is per-airline (see KPIRow).
+        {/* KPI row — CPI-rendered tiles + click-to-expand detail (SKY only;
+            see KPI_ROW_TENANTS). These replace the Superset big-number tiles
+            so the values and their drill-downs share a single source of truth
+            and respond to the Cap Date picker above. The KPI set is
+            per-airline (see KPIRow).
             cap_date: single-day uses the picked day; range uses the window's
             end (most recent) day, since the KPI queries are single-day.
             currency: only meaningful for FJL; ALT ignores it server-side.
             WM is deliberately excluded — WinAir's page leads with the global
             filter bar and the dashboard's own charts, with no KPI strip — and
-            JY and PW joined it 2026-08-27 when they adopted the same chrome.
-            The /kpi endpoints still serve WM, JY and PW, so this is a
-            one-line reinstate. */}
-        {(meta?.tenant === 'ALT' || meta?.tenant === 'FJL') && (
+            JY and PW joined it 2026-08-27 when they adopted the same chrome,
+            FJL on 2026-12-02 (decision D4). The /kpi endpoints still serve
+            them, so each is a one-line reinstate. */}
+        {meta && KPI_ROW_TENANTS.includes(meta.tenant) && (
           <KPIRow
             airlineCode={meta.tenant}
             capDate={(dateFilter.mode === 'single' ? dateFilter.capDateEq : dateFilter.capDateTo) ?? ''}
@@ -1242,6 +1405,10 @@ export default function DashboardViewerPage() {
             duration={durationRange}
             routeOptions={pricesScope.routeOptions}
             active={activeTab === PRICES_TAB}
+            // FJL only: read the cfl endpoints in the chip's currency, on the
+            // ferry duration axis. Undefined / the airline range otherwise.
+            ferryCurrency={isFjl ? fjlCurrency : undefined}
+            durationFull={durationFull}
           />
         </Box>
       )}

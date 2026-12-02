@@ -13,6 +13,7 @@ import EmptyState from '../../components/common/EmptyState';
 import { api } from '../../api';
 import { fetchAllPagesCached } from '../../api/datasetCache';
 import { isAbortError } from '../../api/httpClient';
+import { useTenantChrome } from '../../components/dashboard/tenantChrome';
 import type { CflSnapshot, FilterMetadata, DataFreshness } from '../../types';
 
 interface CflCpiPageProps {
@@ -342,6 +343,11 @@ function downloadBlob(blob: Blob, filename: string) {
 // ────────────────────────────────────────────────────────────────────────
 export default function CflCpiPage({ tenantCode }: CflCpiPageProps) {
   const pageTitle = `Cruise/Ferry CPI – ${tenantCode}`;
+  // Fjord Line's brand accents, mirroring AirlineCpiPage (decision D7: brand
+  // colours only, no behaviour change). Null for the platform admin, whose
+  // view keeps theme primary.
+  const chrome = useTenantChrome();
+  const brandInk = chrome?.brandInk;
 
   const [filters, setFilters] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(false);
@@ -613,7 +619,8 @@ export default function CflCpiPage({ tenantCode }: CflCpiPageProps) {
               fontWeight: 500,
               textTransform: 'none',
             },
-            '& .MuiTabs-indicator': { height: 2 },
+            '& .MuiTabs-indicator': { height: 2, ...(chrome && { bgcolor: brandInk }) },
+            ...(chrome && { '& .MuiTab-root.Mui-selected': { color: brandInk } }),
           }}
         >
           <Tab label="Pricing" />
@@ -632,6 +639,7 @@ export default function CflCpiPage({ tenantCode }: CflCpiPageProps) {
                 py: 0.25,
                 px: 1,
                 mb: 0.25,
+                ...(chrome && { color: brandInk }),
               }}
             >
               Export
@@ -710,7 +718,7 @@ export default function CflCpiPage({ tenantCode }: CflCpiPageProps) {
           startIcon={<RestartAlt sx={{ fontSize: 13 }} />}
           onClick={handleResetClientFilters}
           disabled={!hasClientFilters}
-          sx={{ fontSize: 11, textTransform: 'none', minHeight: 26, py: 0.25, px: 0.75 }}
+          sx={{ fontSize: 11, textTransform: 'none', minHeight: 26, py: 0.25, px: 0.75, ...(chrome && { color: brandInk }) }}
         >
           Reset
         </Button>
@@ -720,14 +728,18 @@ export default function CflCpiPage({ tenantCode }: CflCpiPageProps) {
       <Box sx={{ flex: 1, display: 'flex', flexDirection: 'column', minHeight: 0 }}>
         {loading && allData.length === 0 ? (
           <Box sx={{ flex: 1, display: 'flex', justifyContent: 'center', alignItems: 'center' }}>
-            <CircularProgress size={28} />
+            <CircularProgress size={28} sx={chrome ? { color: brandInk } : undefined} />
           </Box>
         ) : allData.length === 0 ? (
           <Box sx={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+            {/* No action button here (unlike the airline grid's Load All), so
+                the brand rides on the boat mark; accent is passed for parity
+                should one ever be added. */}
             <EmptyState
-              icon={<DirectionsBoat sx={{ fontSize: 48 }} />}
+              icon={<DirectionsBoat sx={{ fontSize: 48, ...(chrome && { color: brandInk }) }} />}
               title="No CFL Data"
               description="Pick a file date to load FJL cruise/ferry snapshots."
+              accent={chrome?.BANNER_BG}
             />
           </Box>
         ) : (
@@ -832,6 +844,9 @@ interface CflRowProps {
 }
 
 function CflRow({ row, expanded, onToggle }: CflRowProps) {
+  // Its own component, so it reads the chrome from the session rather than
+  // the page's closure — the same as the airline grid's PricingRow.
+  const chrome = useTenantChrome();
   return (
     <>
       <TableRow
@@ -876,7 +891,7 @@ function CflRow({ row, expanded, onToggle }: CflRowProps) {
               bgcolor: 'action.hover',
               p: 1,
               borderLeft: 3,
-              borderColor: 'primary.main',
+              borderColor: chrome ? chrome.brandInk : 'primary.main',
               maxHeight: 150,
               overflowY: 'auto',
             }}>

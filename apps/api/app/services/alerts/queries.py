@@ -18,9 +18,17 @@ magnitude, and they cannot spill.
 
 `airline.py:113` documents the same invariant for the grid. Same table, same
 reason.
+
+FERRY TENANTS (source kind 'cfl', FJL) read `vw_cfl_fjl_fares`, a flat
+one-row-per-fare view, through their own loaders further down. They return the
+SAME dataclasses, keyed by ROUTE-MARKET — "<org>-<dest> (<CUR>)" — so the
+evaluator runs them through its unchanged grain logic. The cap_date-only
+helpers below are shape-agnostic and serve both kinds as they are; the airline
+SQL strings are untouched.
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from datetime import date
 
@@ -28,7 +36,7 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.services.alerts.presets import MAX_WINDOW_DTD, WINDOW_BOUNDS
-from app.services.alerts.views import resolve_view
+from app.services.alerts.views import SOURCE_CFL, resolve_view, source_kind
 
 # Departure-horizon buckets, as a SQL expression. Postgres date - date yields a
 # 0-based integer number of days.
@@ -50,6 +58,52 @@ _BUCKET_SQL = "\n".join(
        for label, _, hi in WINDOW_BOUNDS[:-1]]
     + [f"             ELSE '{WINDOW_BOUNDS[-1][0]}' END"]
 )
+
+# The same ladder for the ferry view, whose departure date is `travel_date`.
+# Built from WINDOW_BOUNDS exactly as _BUCKET_SQL is, so the two kinds can never
+# disagree about which bucket a day falls in. (The view's own `dtd_bucket`
+# column is the DASHBOARD's five-bucket set, '31-60' / '60+', which is not the
+# alert ladder — deliberately not used here.)
+_CFL_BUCKET_SQL = "\n".join(
+    ["        CASE"]
+    + [f"             WHEN travel_date - cap_date <= {hi} THEN '{label}'"
+       for label, _, hi in WINDOW_BOUNDS[:-1]]
+    + [f"             ELSE '{WINDOW_BOUNDS[-1][0]}' END"]
+)
+
+# Rows every ferry loader reads. Two exclusions, both load-bearing:
+#   * org <> dest drops CRUISES (a round trip from and back to one port). They
+#     are not a crossing anyone competes on head to head, and their fare is a
+#     multi-night package that would sit in the same min() as a crossing.
+#   * currency IS NOT NULL — a fare with no currency cannot be placed in a
+#     route-market, and the whole design rests on every key carrying exactly
+#     one currency. (Never NULL on dev today; the guard keeps it that way.)
+_CFL_SCOPE_SQL = """
+               AND org <> dest
+               AND currency IS NOT NULL"""
+
+_CFL_ROUTE_CURRENCY = re.compile(r"^.+-.+ \(([A-Z]{3})\)$")
+
+
+def cfl_route_label(org: str, dest: str, currency: str) -> str:
+    """The ferry route-market key: "Kristiansand-Hirtshals (NOK)".
+
+    One key per (crossing, currency). FJL fares are per-currency ROWS — the
+    Norwegian, Danish and German websites each quote the same sailing in their
+    own currency, never converted — so a key on the crossing alone would put a
+    NOK fare and a EUR fare into one min() and one rank. With the currency in
+    the key, every scope key, dedupe key, payload, message and rank the
+    evaluator builds is single-currency by construction, with no change to its
+    grain logic. The org-dest half matches the airline route form, so the feed
+    filter and the settings pickers treat it like any other route string.
+    """
+    return f"{org}-{dest} ({currency})"
+
+
+def cfl_route_currency(route: str | None) -> str | None:
+    """The currency a route-market key carries, or None if it is not one."""
+    m = _CFL_ROUTE_CURRENCY.match(route or "")
+    return m.group(1) if m else None
 
 
 @dataclass(frozen=True)
@@ -284,6 +338,8 @@ def load_capture(db: Session, tenant_code: str, cap_date: date) -> CaptureAggreg
     index ix_air_snap_<tenant>_pricerec usable, and correctly makes a group with
     no priced inventory vanish rather than report 0.00.
     """
+    if source_kind(tenant_code) == SOURCE_CFL:
+        return _load_capture_cfl(db, tenant_code, cap_date)
     view = resolve_view(tenant_code)
     sql = f"""
         WITH base AS MATERIALIZED (
@@ -371,6 +427,8 @@ def load_service_capture(db: Session, tenant_code: str, cap_date: date) -> Servi
 
     Measured 46 ms warm on JY (776 rows out, HashAggregate, no sort, no spill).
     """
+    if source_kind(tenant_code) == SOURCE_CFL:
+        return _load_service_capture_cfl(db, tenant_code, cap_date)
     view = resolve_view(tenant_code)
     sql = f"""
         WITH base AS MATERIALIZED (
@@ -473,6 +531,286 @@ def load_service_capture(db: Session, tenant_code: str, cap_date: date) -> Servi
         )
 
     return ServiceAggregate(cap_date=cap_date, cells=cells)
+
+
+# ─────────────────────────────────────────────────────────────
+# Ferry (source kind 'cfl') loaders — vw_cfl_fjl_fares
+# ─────────────────────────────────────────────────────────────
+
+def _load_capture_cfl(db: Session, tenant_code: str, cap_date: date) -> CaptureAggregate:
+    """load_capture for the flat ferry view: same dataclasses, route-market keys.
+
+    The airline view pairs our fare and one competitor's on every row; this one
+    has a row per operator per sailing per point of sale, with `role` saying
+    whose fare it is. So "ours" is role = 'reference' (Fjord Line), aggregated
+    on its own rows — there is no competitor fan-out to collapse — and
+    `competitor_count` is the number of distinct competitor operators the feed
+    carries on that route-market and window, priced or not: the same
+    "who is in the comparison" meaning the airline count has.
+
+    Everything groups by currency as well as the crossing and is labelled
+    with cfl_route_label, so one key never holds two currencies. Fare NULL is
+    the view's no-fare marker (NULLIF(total_fare, 0)); `fare > 0` drops it and
+    any non-positive value, exactly as the airline `> 0` filters do. Pinned to
+    one cap_date like every aggregate in this module; the FJL partial index
+    ix_cfl_snap_fjl_grid serves the pin.
+
+    Competitor-only crossings (Larvik-Hirtshals: Color Line only) keep their
+    competitor rows — a rival's price move on a substitute crossing is still
+    news to comp_price_move — but produce no OwnFare, so the position rule
+    never ranks us on a route we do not sail.
+    """
+    view = resolve_view(tenant_code)
+    sql = f"""
+        WITH base AS MATERIALIZED (
+            SELECT org, dest, currency, role, operator,
+                   {_CFL_BUCKET_SQL} AS bkt,
+                   fare
+              FROM {view}
+             WHERE cap_date = :cap
+               AND travel_date >= cap_date
+               AND travel_date <= cap_date + :horizon{_CFL_SCOPE_SQL}
+        ),
+        comp_agg AS (
+            SELECT org, dest, currency, bkt, operator,
+                   min(fare) AS fare,
+                   count(*)  AS obs
+              FROM base
+             WHERE role = 'competitor' AND fare > 0
+             GROUP BY 1, 2, 3, 4, 5
+        ),
+        comp_set AS (
+            SELECT org, dest, currency, bkt,
+                   count(DISTINCT operator) AS n
+              FROM base
+             WHERE role = 'competitor'
+             GROUP BY 1, 2, 3, 4
+        ),
+        own_agg AS (
+            SELECT org, dest, currency, bkt,
+                   min(fare) AS fare,
+                   count(*)  AS obs
+              FROM base
+             WHERE role = 'reference' AND fare > 0
+             GROUP BY 1, 2, 3, 4
+        )
+        SELECT 'comp' AS kind, org, dest, currency, bkt, operator,
+               fare, NULL::bigint AS competitor_count, obs
+          FROM comp_agg
+        UNION ALL
+        SELECT 'own', o.org, o.dest, o.currency, o.bkt, NULL,
+               o.fare, COALESCE(c.n, 0), o.obs
+          FROM own_agg o
+          LEFT JOIN comp_set c USING (org, dest, currency, bkt)
+    """
+    rows = db.execute(text(sql), {"cap": cap_date, "horizon": MAX_WINDOW_DTD}).all()
+
+    competitors: dict[tuple[str, str, str], CompetitorFare] = {}
+    own: dict[tuple[str, str], OwnFare] = {}
+
+    for r in rows:
+        route = cfl_route_label(r.org, r.dest, r.currency)
+        if r.kind == "comp":
+            competitors[(route, r.bkt, r.operator)] = CompetitorFare(
+                route=route, origin=r.org, destination=r.dest,
+                window=r.bkt, competitor=r.operator,
+                fare=_f(r.fare), currency=r.currency, observations=int(r.obs),
+            )
+        else:
+            own[(route, r.bkt)] = OwnFare(
+                route=route, origin=r.org, destination=r.dest,
+                window=r.bkt, fare=_f(r.fare), currency=r.currency,
+                competitor_count=int(r.competitor_count or 0),
+            )
+
+    return CaptureAggregate(cap_date=cap_date, competitors=competitors, own=own)
+
+
+def _load_service_capture_cfl(
+    db: Session, tenant_code: str, cap_date: date
+) -> ServiceAggregate:
+    """load_service_capture for the ferry view: same dataclasses, route-market keys.
+
+    The airline feed writes a row for a departure day even when we have no
+    flight (blank ref_flt_num), which is what lets "no flight at all" be
+    counted. The ferry view has rows only for sailings an operator actually
+    lists, so the DAY SET here is every departure day any operator lists on a
+    route-market, inside the cells where we sail at all:
+
+        a cell        = (route-market, window, trip type) on a route-market and
+                        trip type where we list at least one sailing in this
+                        capture — so Color Line's Larvik-Hirtshals, which we do
+                        not sail, never reports a "gap" of ours
+        own_scheduled = we list a sailing that day, closed ones included
+        own_on_sale   = we list a PRICED sailing that day
+        competitors   = operators with a priced sailing that day
+
+    A day only a competitor lists is therefore "unscheduled" for us — the
+    ferry reading of the airline "no flight" day — and a day we list only as
+    closed or unpriced is "scheduled with no fare". There are no stop counts in
+    a ferry feed: stops stay None, stops_disadvantage is never offered for this
+    source, and a None own_stops would make it inert regardless.
+    """
+    view = resolve_view(tenant_code)
+    sql = f"""
+        WITH base AS MATERIALIZED (
+            SELECT org, dest, currency, trip_type, role, operator,
+                   {_CFL_BUCKET_SQL} AS bkt,
+                   travel_date, fare
+              FROM {view}
+             WHERE cap_date = :cap
+               AND travel_date >= cap_date
+               AND travel_date <= cap_date + :horizon{_CFL_SCOPE_SQL}
+        ),
+        own_cells AS (
+            SELECT DISTINCT org, dest, currency, trip_type
+              FROM base
+             WHERE role = 'reference'
+        ),
+        cell_base AS (
+            SELECT b.*
+              FROM base b
+              JOIN own_cells USING (org, dest, currency, trip_type)
+        ),
+        own_day AS (
+            SELECT org, dest, currency, trip_type, bkt, travel_date,
+                   bool_or(role = 'reference')                             AS scheduled,
+                   bool_or(role = 'reference' AND COALESCE(fare, 0) > 0)   AS on_sale,
+                   min(fare) FILTER (WHERE role = 'reference' AND fare > 0) AS fare
+              FROM cell_base
+             GROUP BY 1, 2, 3, 4, 5, 6
+        ),
+        comp_day AS (
+            SELECT org, dest, currency, trip_type, bkt, travel_date, operator,
+                   min(fare) FILTER (WHERE fare > 0) AS fare
+              FROM cell_base
+             WHERE role = 'competitor'
+             GROUP BY 1, 2, 3, 4, 5, 6, 7
+            HAVING count(*) FILTER (WHERE fare > 0) > 0
+        )
+        SELECT 'own'::text AS kind, org, dest, currency, trip_type, bkt, travel_date,
+               NULL::text AS operator, scheduled, on_sale, fare
+          FROM own_day
+        UNION ALL
+        SELECT 'comp', org, dest, currency, trip_type, bkt, travel_date,
+               operator, NULL::boolean, NULL::boolean, fare
+          FROM comp_day
+    """
+    rows = db.execute(text(sql), {"cap": cap_date, "horizon": MAX_WINDOW_DTD}).all()
+
+    own: dict[tuple[str, str, str], dict] = {}
+    comps: dict[tuple[str, str, str], dict] = {}
+    meta: dict[tuple[str, str, str], tuple[str, str]] = {}
+
+    for r in rows:
+        route = cfl_route_label(r.org, r.dest, r.currency)
+        key = (route, r.bkt, r.trip_type)
+        meta.setdefault(key, (r.org, r.dest))
+        if r.kind == "own":
+            fare = _f(r.fare)
+            own.setdefault(key, {})[r.travel_date] = {
+                "own_scheduled": bool(r.scheduled),
+                "own_on_sale": bool(r.on_sale),
+                "own_stops": None,
+                "own_stops_complete": False,
+                "own_fare": fare,
+                # As on the airline side: the currency of OUR priced fare.
+                "currency": r.currency if fare is not None else None,
+            }
+        else:
+            comps.setdefault(key, {}).setdefault(r.travel_date, []).append(
+                ServiceCompetitorDay(
+                    competitor=r.operator, stops=None,
+                    fare=_f(r.fare), currency=r.currency,
+                )
+            )
+
+    cells: dict[tuple[str, str, str], ServiceCell] = {}
+    for key, day_map in own.items():
+        route, window, trip = key
+        origin, destination = meta[key]
+        by_day = comps.get(key, {})
+        cells[key] = ServiceCell(
+            route=route, origin=origin, destination=destination,
+            trip_type=trip, window=window,
+            days=tuple(
+                ServiceDay(
+                    dep_date=d,
+                    competitors=tuple(sorted(by_day.get(d, ()),
+                                             key=lambda c: c.competitor)),
+                    **day_map[d],
+                )
+                for d in sorted(day_map)
+            ),
+        )
+
+    return ServiceAggregate(cap_date=cap_date, cells=cells)
+
+
+def cfl_options(db: Session, tenant_code: str) -> tuple[list[str], list[str], int | None]:
+    """(route-markets, competitor operators, quote horizon) of the newest capture.
+
+    The ferry half of the settings pickers. Same rule as the airline options —
+    what the LATEST capture carries — and the same pinned-cap_date shape, read
+    with the loaders' own scope (crossings only, currency known) so a picker
+    can only offer a key the evaluator can actually produce. Competitor-only
+    crossings are included: comp_price_move and comp_price_threshold can watch
+    them even though the position rule never ranks us there.
+    """
+    view = resolve_view(tenant_code)
+    cap = db.execute(text(f"SELECT max(cap_date) FROM {view}")).scalar()
+    if cap is None:
+        return [], [], None
+    rows = db.execute(
+        text(f"""
+            SELECT DISTINCT org, dest, currency,
+                   CASE WHEN role = 'competitor' THEN operator END AS competitor
+              FROM {view}
+             WHERE cap_date = :cap{_CFL_SCOPE_SQL}
+        """),
+        {"cap": cap},
+    ).all()
+    horizon = db.execute(
+        text(f"""
+            SELECT max(travel_date - cap_date)
+              FROM {view}
+             WHERE cap_date = :cap{_CFL_SCOPE_SQL}
+        """),
+        {"cap": cap},
+    ).scalar()
+    routes = sorted({cfl_route_label(r.org, r.dest, r.currency) for r in rows})
+    comps = sorted({r.competitor for r in rows if r.competitor})
+    return routes, comps, horizon
+
+
+def cfl_feed_row_counts(
+    db: Session, tenant_code: str, cap_dates: list[date]
+) -> dict[date, dict[tuple[str, str, str, str], int]]:
+    """Rows per FEED — (org, dest, currency, operator) — per capture.
+
+    The ferry completeness guard's input (evaluator._cfl_judge). A ferry scrape
+    goes partial by dropping whole feeds, which a total row count cannot see,
+    so the guard needs the count broken down. Same scope as the loaders
+    (crossings, currency known), so a cruise or a Monday-only route can never
+    vote on whether the daily core arrived. A bound date array, exactly like
+    capture_row_counts, so the cap_date index serves it.
+    """
+    if not cap_dates:
+        return {}
+    view = resolve_view(tenant_code)
+    rows = db.execute(
+        text(f"""
+            SELECT cap_date, org, dest, currency, operator, count(*) AS n
+              FROM {view}
+             WHERE cap_date = ANY(CAST(:dates AS date[])){_CFL_SCOPE_SQL}
+             GROUP BY 1, 2, 3, 4, 5
+        """),
+        {"dates": [d.isoformat() for d in cap_dates]},
+    ).all()
+    out: dict[date, dict[tuple[str, str, str, str], int]] = {}
+    for r in rows:
+        out.setdefault(r.cap_date, {})[(r.org, r.dest, r.currency, r.operator)] = int(r.n)
+    return out
 
 
 def last_emitted_state(

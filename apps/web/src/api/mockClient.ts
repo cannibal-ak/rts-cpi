@@ -1,7 +1,7 @@
 /**
  * In-memory mock API client — for offline demos without a backend.
  */
-import type { CpiApiClient, SnapshotQuery, JobQuery, DashboardChartsResponse, DashboardFilterConfigResponse, DashboardFilterSelections, DashboardPermalinkResponse, DashboardTabsResponse, KpiKey, KpiSummaryResponse, KpiDetailResponse, PriceHistoryQuery, PricePointsQuery } from './client';
+import type { CpiApiClient, SnapshotQuery, JobQuery, DashboardChartsResponse, DashboardFilter, DashboardFilterConfigResponse, DashboardFilterSelections, DashboardPermalinkResponse, DashboardTabsResponse, KpiKey, KpiSummaryResponse, KpiDetailResponse, PriceHistoryQuery, PricePointsQuery, CflPricePoint, CflPricePointsQuery, CflPriceHistoryQuery } from './client';
 import type {
   Paginated,
   AlertRule,
@@ -78,6 +78,68 @@ const _mockPresets: AlertPreset[] = mockAlertPresets.map(p => ({ ...p }));
 const _byNewest = (a: AlertEvent, b: AlertEvent) =>
   b.triggered_at.localeCompare(a.triggered_at);
 
+// ── FJL ferry fixture (offline demo only) ──
+// Deterministic, so offline screenshots are stable: two operators, two
+// sailings each, a fortnight of departures per requested route. Each currency
+// has its OWN fixture price level rather than one derived from another — FJL
+// fares are never FX-converted, and the fixture should not suggest they are.
+const MOCK_FERRY_LEVEL: Record<string, number> = { NOK: 980, DKK: 640, EUR: 86 };
+const MOCK_FERRY_POS: Record<string, string> = { NOK: 'NO', DKK: 'DK', EUR: 'DE' };
+const MOCK_FERRY_SAILINGS = [
+  { airline: 'Fjord Line', role: 'reference' as const, ship: 'Fjord FSTR.', product: 'ESTD', dep: '08:00', mins: 135 },
+  { airline: 'Fjord Line', role: 'reference' as const, ship: 'Fjord FSTR.', product: 'ESTD', dep: '16:30', mins: 135 },
+  { airline: 'Color Line', role: 'competitor' as const, ship: 'SuperSpeed 1', product: 'EC', dep: '07:30', mins: 195 },
+  { airline: 'Color Line', role: 'competitor' as const, ship: 'SuperSpeed 2', product: 'EC', dep: '12:15', mins: 195 },
+];
+
+const hhmm = (minutes: number) =>
+  `${String(Math.floor(minutes / 60) % 24).padStart(2, '0')}:${String(minutes % 60).padStart(2, '0')}`;
+
+function mockFerryPoints(q: CflPricePointsQuery): CflPricePoint[] {
+  const currency = (q.currency ?? 'NOK').toUpperCase();
+  const level = MOCK_FERRY_LEVEL[currency] ?? MOCK_FERRY_LEVEL.NOK;
+  const capDate = q.cap_date ?? '2026-05-22';
+  const base = Date.parse(`${capDate}T00:00:00Z`);
+  const points: CflPricePoint[] = [];
+  (q.routes ?? '').split(',').filter(Boolean).forEach((market, m) => {
+    const [origin, destination] = market.split('-');
+    for (let day = 1; day <= 14; day += 1) {
+      const depDate = new Date(base + day * 86_400_000).toISOString().slice(0, 10);
+      MOCK_FERRY_SAILINGS.forEach((s, i) => {
+        const fare = Math.round(level * (1 + 0.22 * Math.sin(day * 0.9 + i * 1.7 + m)));
+        const vehicle = Math.round(fare * 0.7);
+        const [h, mm] = s.dep.split(':').map(Number);
+        points.push({
+          airline: s.airline, role: s.role, flt_num: null,
+          market, origin, destination, dep_date: depDate,
+          dep_time: s.dep, arr_time: hhmm(h * 60 + mm + s.mins), duration_min: s.mins,
+          stops: null, via: null, trip_type: 'OW',
+          cab_code: 'none', cab_name: null, bkg_class: null, ff_code: s.product, equip_code: s.ship, seats: null,
+          curr: currency, base_fare: fare, tax: 0, yq: 0, yr: 0, tot_fare: fare,
+          cap_date: capDate, cap_time: '06:00:00', dbd: day,
+          ship: s.ship, product: s.product, pax_fare: fare - vehicle, veh_fare: vehicle, cab_fare: 0,
+          num_pax: 1, veh_size: '5', cabin_desc: null, pos_market: MOCK_FERRY_POS[currency] ?? null,
+        });
+      });
+    }
+  });
+  return q.trip_type ? points.filter(p => p.trip_type === q.trip_type) : points;
+}
+
+// Dashboard 10's three visible filters, so the offline FJL bar and Latest
+// Prices speak in port names rather than the airline fixture's stations.
+// dataset_id 0 is a placeholder — nothing offline reads it.
+const MOCK_FJL_FILTERS: DashboardFilter[] = [
+  { id: 'NATIVE_FILTER-fjl-Route', field: 'route', label: 'Route (O&D)', description: 'Origin → Destination',
+    dataset_id: 0, multi_select: true,
+    values: ['Hirtshals → Kristiansand', 'Hirtshals → Larvik', 'Kristiansand → Hirtshals', 'Larvik → Hirtshals'],
+    charts_in_scope: null },
+  { id: 'NATIVE_FILTER-fjl-DaysLeft', field: 'days_left', label: 'Days Left', description: 'Days to departure',
+    dataset_id: 0, multi_select: true, values: ['1', '7', '14', '30'], charts_in_scope: null },
+  { id: 'NATIVE_FILTER-fjl-TripType', field: 'trip_type', label: 'Trip Type', description: null,
+    dataset_id: 0, multi_select: true, values: ['CRUISE', 'OW', 'RT'], charts_in_scope: null },
+];
+
 export const mockClient: CpiApiClient = {
   airline: {
     listSnapshots: (q?: SnapshotQuery) =>
@@ -123,6 +185,38 @@ export const mockClient: CpiApiClient = {
       delay(paginate(mockCflSnapshots, q?.page as number, q?.page_size as number)),
     getFilterMetadata: (_tenant?: string) => delay(mockFilterMetadata.cfl),
     exportSnapshots: (_q?: Record<string, string>) => delay(undefined),
+    listCflPricePoints: (q: CflPricePointsQuery) =>
+      delay({
+        cap_date: q.cap_date ?? '2026-05-22',
+        routes: (q.routes ?? '').split(',').filter(Boolean),
+        currency: (q.currency ?? 'NOK').toUpperCase(),
+        truncated: false,
+        truncated_routes: [],
+        points: mockFerryPoints(q),
+        no_fare_days: [],
+      }),
+    // Four weekly captures ending on the fixture's capture day, in the
+    // requested currency's own fixture level.
+    getCflPriceHistory: (q: CflPriceHistoryQuery) =>
+      delay({
+        airline: q.airline,
+        flt_num: null,
+        trip_type: q.trip_type ?? null,
+        origin: q.origin,
+        destination: q.destination,
+        dep_date: q.dep_date,
+        curr: (q.currency ?? 'NOK').toUpperCase(),
+        points: [21, 14, 7, 0].map((daysBefore, i) => {
+          const level = MOCK_FERRY_LEVEL[(q.currency ?? 'NOK').toUpperCase()] ?? MOCK_FERRY_LEVEL.NOK;
+          return {
+            cap_date: new Date(Date.parse('2026-05-22T00:00:00Z') - daysBefore * 86_400_000).toISOString().slice(0, 10),
+            cap_time: '06:00:00',
+            tot_fare: Math.round(level * (0.9 + 0.06 * i)),
+            seats: null,
+            dbd: null,
+          };
+        }),
+      }),
   },
   ingestion: {
     // Phase A overhaul — no realistic in-memory simulation of staged uploads;
@@ -760,7 +854,7 @@ export const mockClient: CpiApiClient = {
     ): Promise<DashboardPermalinkResponse> => delay({ key: null }),
     getFilterConfig: (dashboardId: string): Promise<DashboardFilterConfigResponse> => delay({
       dashboard_id: dashboardId,
-      filters: [
+      filters: dashboardId === '3' ? MOCK_FJL_FILTERS : [
         // Scopes differ on purpose so chart view's per-chart filtering is
         // exercisable offline: Route reaches both charts, Days Left only one.
         { id: 'NATIVE_FILTER-Route',    field: 'route',     label: 'Route (O&D)', description: 'Origin → Destination',

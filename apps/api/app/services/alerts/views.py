@@ -10,15 +10,31 @@ test asserts the two cannot drift.
 Deriving rather than re-declaring also means onboarding a tenant to alerting is
 one entry in `AIRLINE_VIEW_MAP` plus one env var, never a second place to
 forget.
+
+CRUISE/FERRY TENANTS (FJL) read a different relation SHAPE, not just a
+different relation. The airline views pair our fare and one competitor's on the
+same row (ref_* / comp_*); `vw_cfl_fjl_fares` is flat — one row per scraped fare
+per operator, with a `role` column saying whose it is and a `currency` per point
+of sale. So FJL is registered HERE only, never in AIRLINE_VIEW_MAP (that map is
+the airline grid's whitelist, and a ferry view there would be read with airline
+column names), and `source_kind` tells queries.py which loader shape to use.
 """
 from __future__ import annotations
 
 from app.routers.airline import AIRLINE_VIEW_MAP
 
-# A straight alias today. It exists as a separate name so that if alerting ever
-# needs to read a different relation for some tenant (a materialised rollup,
-# say), that divergence has somewhere to live that is not the grid's whitelist.
-ALERT_VIEW_MAP: dict[str, str] = dict(AIRLINE_VIEW_MAP)
+# The two source shapes the evaluator knows how to read.
+SOURCE_AIRLINE = "airline"
+SOURCE_CFL = "cfl"
+
+# Every airline entry is AIRLINE_VIEW_MAP's own, unchanged; the ferry tenant is
+# added alongside. A separate name so alerting can read a relation the grid's
+# whitelist does not carry.
+ALERT_VIEW_MAP: dict[str, str] = {**AIRLINE_VIEW_MAP, "FJL": "vw_cfl_fjl_fares"}
+
+# Tenants whose view is NOT airline-shaped. Anything absent is airline, so the
+# six airline tenants take exactly the path they always took.
+_SOURCE_KIND: dict[str, str] = {"FJL": SOURCE_CFL}
 
 
 class UnknownTenantView(KeyError):
@@ -42,3 +58,8 @@ def resolve_view(tenant_code: str) -> str:
 
 def is_alertable(tenant_code: str) -> bool:
     return (tenant_code or "").strip().upper() in ALERT_VIEW_MAP
+
+
+def source_kind(tenant_code: str) -> str:
+    """Which loader shape a tenant's view needs: 'airline' (default) or 'cfl'."""
+    return _SOURCE_KIND.get((tenant_code or "").strip().upper(), SOURCE_AIRLINE)
