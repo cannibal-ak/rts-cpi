@@ -879,7 +879,10 @@ export default function LatestPricesPanel({
       )}
       {markets.length > ROUTE_STYLE_COUNT && (
         <Alert severity="info" sx={{ mb: 0.5, py: 0, fontSize: 11.5 }}>
-          Line styles repeat after {ROUTE_STYLE_COUNT} routes — colour still identifies the {isFerry ? 'operator' : 'airline'}.
+          {/* One string per mode, so the airline line keeps its exact text nodes. */}
+          Line styles repeat after {ROUTE_STYLE_COUNT}{isFerry
+            ? ' routes — colour still identifies the operator.'
+            : ' routes — colour still identifies the airline.'}
         </Alert>
       )}
       {hiddenPinnedCount > 0 && (
@@ -929,7 +932,13 @@ export default function LatestPricesPanel({
           <Box sx={{ position: 'absolute', inset: 0, overflowY: 'auto' }}>
             <EmptyState
               title="No fares match the current filters"
-              description="Nothing was observed for these routes on the selected capture date, or the other filters have excluded everything. Try widening them."
+              // Ferry: the currency is a filter too, and the likeliest one to
+              // blame — each is a different point of sale, and every cruise
+              // is sold in a single currency, so "widen the filters" alone
+              // would send the user looking in the wrong place.
+              description={isFerry
+                ? `Nothing was observed for these routes in ${ferryCurrency} on the selected capture date, or the other filters have excluded everything. Each currency is a different point of sale and some routes — the cruises — are sold in one currency only, so try another currency or widen the filters.`
+                : 'Nothing was observed for these routes on the selected capture date, or the other filters have excluded everything. Try widening them.'}
             />
           </Box>
         )}
