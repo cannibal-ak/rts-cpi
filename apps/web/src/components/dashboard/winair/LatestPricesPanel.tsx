@@ -24,7 +24,15 @@ import { useCarrierColorTable } from '../tenantCarrierColors';
 import { FULL_DEP_RANGE, FULL_DURATION_RANGE, isNarrowed, type Range } from './PriceChartFilters';
 import { useBrandedChrome } from '../tenantChrome';
 import { api } from '../../../api';
-import type { PricePoint, NoFareDay } from '../../../api/client';
+import type { CflPricePoint, PricePoint, PricePointsResponse, NoFareDay } from '../../../api/client';
+
+/** The cfl endpoints serve one tenant. Sent explicitly, as CflCpiPage does:
+ *  an FJL user may send it and the platform admin must. */
+const CFL_TENANT = 'FJL';
+
+/** Feed strings go into the tooltip's HTML, so the ferry branch escapes them. */
+const escapeHtml = (s: string) =>
+  s.replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]!));
 
 // Only the pieces this chart draws are registered — the full ECharts bundle
 // is roughly twice the size and everything else in it is unused here.
@@ -82,6 +90,20 @@ interface LatestPricesPanelProps {
    * a re-measure.
    */
   active: boolean;
+  /**
+   * Set for a cruise/ferry tenant (FJL), and only then: the pane reads the cfl
+   * endpoints, in THIS currency, and speaks ferry (operators, sailings, ships).
+   * One prop carries both the mode and the currency so the ferry path cannot
+   * exist without a currency — FJL fares are per-currency rows and are never
+   * mixed. Omitted (every airline), the pane is exactly what it always was.
+   */
+  ferryCurrency?: string;
+  /**
+   * The duration axis's full extent — what `duration` counts as "not
+   * narrowed". Airlines stop at 24h; ferry sailings run to 48h. Defaults to the
+   * airline range.
+   */
+  durationFull?: Range;
 }
 
 /**
@@ -226,8 +248,10 @@ function FloatingCard({ pos, boundsRef, onMoveEnd, onRaise, children }: {
 export default function LatestPricesPanel({
   routes, capDate, noCaptureInRange = false, showCapDate = false,
   stops, fltNums, daysLeft, tripTypes, depTime, duration, routeOptions, active,
+  ferryCurrency, durationFull = FULL_DURATION_RANGE,
 }: LatestPricesPanelProps) {
   const { brandInk, BANNER_BG } = useBrandedChrome();
+  const isFerry = ferryCurrency !== undefined;
 
   const theme = useTheme();
   const hostRef = useRef<HTMLDivElement | null>(null);
@@ -296,7 +320,22 @@ export default function LatestPricesPanel({
     const controller = new AbortController();
     setLoading(true);
     setError(null);
-    api.airline
+    // Ferry: the cfl twin of the airline endpoint, pinned to ONE currency. No
+    // include_availability (ferries have no sold-out / not-on-sale markers)
+    // and no stops / flight number (ferries have neither). Same response
+    // shape, so everything below is shared.
+    const request: Promise<PricePointsResponse> = isFerry
+      ? api.cfl.listCflPricePoints(
+        {
+          tenant: CFL_TENANT,
+          routes: routesKey,
+          currency: ferryCurrency,
+          ...(capDate ? { cap_date: capDate } : {}),
+          ...(singleTripType ? { trip_type: singleTripType } : {}),
+        },
+        { signal: controller.signal },
+      )
+      : api.airline
       .listPricePoints(
         {
           routes: routesKey,
@@ -307,7 +346,8 @@ export default function LatestPricesPanel({
           ...(singleTripType ? { trip_type: singleTripType } : {}),
         },
         { signal: controller.signal },
-      )
+      );
+    request
       .then(res => {
         setFetched(res.points);
         setCurrency(res.currency);
@@ -332,11 +372,11 @@ export default function LatestPricesPanel({
         if (!controller.signal.aborted) setLoading(false);
       });
     return () => controller.abort();
-  }, [routesKey, capDate, singleStop, singleFltNum, singleTripType, noCaptureInRange]);
+  }, [routesKey, capDate, singleStop, singleFltNum, singleTripType, noCaptureInRange, isFerry, ferryCurrency]);
 
   // ── Client-side refinement ──────────────────────────────────────────
   const depNarrowed = isNarrowed(depTime, FULL_DEP_RANGE);
-  const durNarrowed = isNarrowed(duration, FULL_DURATION_RANGE);
+  const durNarrowed = isNarrowed(duration, durationFull);
 
   const points = useMemo(() => {
     const stopSet = stops.length ? new Set(stops) : null;
@@ -375,11 +415,12 @@ export default function LatestPricesPanel({
   }, [fetched, depNarrowed, durNarrowed]);
 
   // How many fares the Days Left filter cannot reach, stated rather than
-  // silently dropped. See DAYS_LEFT_MAX for why the ceiling exists.
+  // silently dropped. See DAYS_LEFT_MAX for why the ceiling exists — and why
+  // a ferry tenant has none: its filter is built on the fares' own days_left.
   const beyondDaysLeftRange = useMemo(() => {
-    if (!daysLeft.length) return 0;
+    if (isFerry || !daysLeft.length) return 0;
     return fetched.filter(p => p.dbd !== null && p.dbd > DAYS_LEFT_MAX).length;
-  }, [fetched, daysLeft]);
+  }, [fetched, daysLeft, isFerry]);
 
   // A no-fare day carries no stops and no flight number, so it cannot honestly
   // satisfy either filter — any stops/flight selection hides the markers,
@@ -431,6 +472,9 @@ export default function LatestPricesPanel({
     const ink = theme.palette.text.primary;
     const muted = theme.palette.text.secondary;
     const line = theme.palette.divider;
+    // Ferry: the response echoes the requested currency; the prop is only a
+    // fallback, so the axis can never name a currency other than the chip's.
+    const axisCurrency = isFerry ? currency ?? ferryCurrency : currency;
 
     // Brand ink, lightened in dark mode like the sidebar ink. Worn by the
     // zoom sliders (otherwise stock ECharts blue) and by the host carrier's
@@ -582,6 +626,19 @@ export default function LatestPricesPanel({
           const p: PricePoint = params.data?.point;
           if (!p) return '';
           const clock = formatClock(p.dep_time);
+          if (isFerry) {
+            // Operator and ship where an airline shows its code and flight
+            // number; the route in arrow form, as the filter bar writes it.
+            const ship = (p as CflPricePoint).ship ?? p.equip_code;
+            return [
+              `<b><span style="color:${colorMap[p.airline]}">${escapeHtml(p.airline)}</span></b>`
+                + `${ship ? ` ${escapeHtml(ship)}` : ''}`
+                + `${multiRoute ? ` · ${escapeHtml(p.market.replace('-', ' → '))}` : ''}`,
+              `${p.dep_date}${clock ? ` ${clock}` : ''}`,
+              `<b>${p.tot_fare.toFixed(2)}</b> ${escapeHtml(p.curr ?? ferryCurrency ?? '')}`,
+              '<i style="opacity:.7">click to pin details</i>',
+            ].join('<br/>');
+          }
           return [
             // The code wears its series colour, so WM reads brand red and
             // every carrier's tooltip echoes its line.
@@ -605,7 +662,7 @@ export default function LatestPricesPanel({
       yAxis: [
         {
           type: 'value',
-          name: currency ? `Fare (${currency})` : 'Fare',
+          name: axisCurrency ? `Fare (${axisCurrency})` : 'Fare',
           nameLocation: 'middle',
           nameGap: 42,
           nameTextStyle: { color: muted, fontSize: 11 },
@@ -630,7 +687,7 @@ export default function LatestPricesPanel({
       ],
       series,
     };
-  }, [airlines, markets, multiRoute, colorMap, points, visibleNoFareDays, currency, theme]);
+  }, [airlines, markets, multiRoute, colorMap, points, visibleNoFareDays, currency, theme, isFerry, ferryCurrency]);
 
   // ── Chart lifecycle ─────────────────────────────────────────────────
   // Initialised on first activation, because ECharts binding to a display:none
@@ -681,7 +738,8 @@ export default function LatestPricesPanel({
   // The zoom window and legend toggles belong to one query: a route set on one
   // capture day. Within it, a rebuilt option (a filter, the theme) carries
   // them over; a new query starts from the full range.
-  const viewScope = `${routesKey}|${capDate ?? ''}`;
+  // A ferry currency is part of the query too: other prices, other extent.
+  const viewScope = `${routesKey}|${capDate ?? ''}${isFerry ? `|${ferryCurrency}` : ''}`;
   const viewScopeRef = useRef<string | null>(null);
 
   useEffect(() => {
@@ -751,7 +809,9 @@ export default function LatestPricesPanel({
           <Tooltip
             key={m}
             title={defaultRoute
-              ? 'No route selected — showing the first one. Pick Route (O&D) above to change or add routes.'
+              ? (isFerry
+                ? 'No route selected — showing the default route. Pick Route (O&D) above to change or add routes.'
+                : 'No route selected — showing the first one. Pick Route (O&D) above to change or add routes.')
               : ''}
           >
             <Chip
@@ -783,7 +843,17 @@ export default function LatestPricesPanel({
         )}
       </Box>
 
-      {droppedUnknownTime > 0 && (
+      {/* Ferry wording names the arrival too: every priced FJL sailing has a
+          departure time, but some publish no arrival and so no crossing time
+          — the usual reason a narrowed Crossing Time drops one. */}
+      {droppedUnknownTime > 0 && isFerry && (
+        <Alert severity="info" sx={{ mb: 0.5, py: 0, fontSize: 11.5 }}>
+          {droppedUnknownTime} fare{droppedUnknownTime > 1 ? 's carry' : ' carries'} no departure
+          or arrival time, so {droppedUnknownTime > 1 ? 'they cannot' : 'it cannot'} be matched
+          against the time filters and {droppedUnknownTime > 1 ? 'are' : 'is'} not shown.
+        </Alert>
+      )}
+      {droppedUnknownTime > 0 && !isFerry && (
         <Alert severity="info" sx={{ mb: 0.5, py: 0, fontSize: 11.5 }}>
           {droppedUnknownTime} fare{droppedUnknownTime > 1 ? 's carry' : ' carries'} no departure
           time, so {droppedUnknownTime > 1 ? 'they cannot' : 'it cannot'} be matched against the
@@ -809,7 +879,7 @@ export default function LatestPricesPanel({
       )}
       {markets.length > ROUTE_STYLE_COUNT && (
         <Alert severity="info" sx={{ mb: 0.5, py: 0, fontSize: 11.5 }}>
-          Line styles repeat after {ROUTE_STYLE_COUNT} routes — colour still identifies the airline.
+          Line styles repeat after {ROUTE_STYLE_COUNT} routes — colour still identifies the {isFerry ? 'operator' : 'airline'}.
         </Alert>
       )}
       {hiddenPinnedCount > 0 && (
@@ -837,7 +907,7 @@ export default function LatestPricesPanel({
             <EmptyState
               icon={<TravelExplore sx={{ fontSize: 56 }} />}
               title="No routes available"
-              description="This dashboard is not offering any Route (O&D) values, so there is nothing to plot. That usually means the capture date holds no data for this airline."
+              description={`This dashboard is not offering any Route (O&D) values, so there is nothing to plot. That usually means the capture date holds no data for this ${isFerry ? 'operator' : 'airline'}.`}
             />
           </Box>
         )}
@@ -885,6 +955,7 @@ export default function LatestPricesPanel({
                   showMarket={multiRoute}
                   onClose={() => closeCard(key)}
                   dragHandle={dragHandle}
+                  ferryCurrency={ferryCurrency}
                 />
               )}
             </FloatingCard>
