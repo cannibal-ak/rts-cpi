@@ -207,6 +207,14 @@ function FerryRows({ point }: { point: CflPricePoint }) {
  * the operator publishes them. Some fares (cruise packages) publish only the
  * total, with every part zero; saying so beats three rows of 0.00 that do not
  * add up to it.
+ *
+ * pax_fare is the price PER PASSENGER, not the passengers' share of the
+ * total: on dev, every priced row with num_pax = 2 (Fjord Line's overnight
+ * crossings, Color Line's cruises) reconciles as 2 × pax + vehicle + cabin =
+ * total and none as pax + vehicle + cabin. So a multi-passenger fare shows
+ * its count, "2 × 350.00", and the rows visibly add up. Where even that does
+ * not reconcile (Go Nordic's cruises publish a cabin part only), the card
+ * says so instead of implying the parts are the whole fare.
  */
 function FerrySplit({ point }: { point: CflPricePoint }) {
   const pax = toAmount(point.pax_fare);
@@ -219,12 +227,25 @@ function FerrySplit({ point }: { point: CflPricePoint }) {
       </Typography>
     );
   }
+  const paxCount = point.num_pax != null && point.num_pax > 1 ? point.num_pax : 1;
+  const parts = paxCount * (pax ?? 0) + (veh ?? 0) + (cab ?? 0);
+  // Taxes are 0 throughout this feed; either reading of them reconciles.
+  const reconciles = [point.tot_fare, point.tot_fare - point.tax]
+    .some(total => Math.abs(parts - total) < 0.005);
   return (
     <>
-      <DetailRow label="Passenger" value={pax === null ? '' : money(pax)} />
+      <DetailRow
+        label={paxCount > 1 ? 'Passengers' : 'Passenger'}
+        value={pax === null ? '' : paxCount > 1 ? `${paxCount} × ${money(pax)}` : money(pax)}
+      />
       <DetailRow label="Vehicle" value={veh === null ? '' : money(veh)} tint />
       <DetailRow label="Cabin" value={cab === null ? '' : money(cab)} />
       {point.tax > 0 && <DetailRow label="Tax" value={money(point.tax)} tint />}
+      {!reconciles && (
+        <Typography sx={{ fontSize: 10, color: 'text.secondary', px: 1, py: 0.15 }}>
+          The published parts do not add up to the total for this fare.
+        </Typography>
+      )}
     </>
   );
 }
@@ -249,8 +270,18 @@ export default function PriceDetailCard({
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historyError, setHistoryError] = useState<string | null>(null);
 
+  // Ferry only: the in-flight flag is neither a guard nor a trigger here. As
+  // one, it re-ran this effect the moment the effect itself set it true, and
+  // that re-run's cleanup cancelled the request just started — the history
+  // never landed and the spinner stayed up for good (reproduced against
+  // react-dom 18). The airline path keeps its original guard and trigger set
+  // untouched, so WM/DA/5L/JY/PW behave exactly as before; that same
+  // pre-existing defect on their side is reported for the owner to approve
+  // rather than changed under invariant 2.
+  const loadingTrigger = isFerry ? false : historyLoading;
+
   useEffect(() => {
-    if (!showHistory || history !== null || historyLoading) return;
+    if (!showHistory || history !== null || (!isFerry && historyLoading)) return;
     let cancelled = false;
     setHistoryLoading(true);
     setHistoryError(null);
@@ -288,7 +319,10 @@ export default function PriceDetailCard({
       })
       .finally(() => { if (!cancelled) setHistoryLoading(false); });
     return () => { cancelled = true; };
-  }, [showHistory, history, historyLoading, point, isFerry, ferryCurrency]);
+    // historyLoading is read only on the airline path, where loadingTrigger
+    // IS historyLoading — the airline dependency values are unchanged.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [showHistory, history, loadingTrigger, point, isFerry, ferryCurrency]);
 
   // Surcharges are folded into one line so Base + Tax + Surcharges always
   // reconciles to Total. Splitting YQ and YR out would be four rows that
@@ -418,8 +452,10 @@ export default function PriceDetailCard({
         {/* Price block */}
         <Box sx={{ borderTop: 1, borderColor: 'divider', mt: 0.25, pt: 0.25 }}>
           <Typography sx={{ fontSize: 10.5, fontWeight: 600, color: 'text.secondary', px: 1 }}>
-            {/* Ferry: the row's own currency, which is the one selected. */}
-            {isFerry ? 'Price' : 'Outbound Price'} {(point.curr || currency) && `(${point.curr || currency})`}
+            {/* Ferry: the row's own currency, which is the one selected. The
+                space rides inside the label so the airline line keeps its
+                exact text nodes ("Outbound Price ", "(USD)"). */}
+            {isFerry ? 'Price ' : 'Outbound Price '}{(point.curr || currency) && `(${point.curr || currency})`}
           </Typography>
           <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', px: 1 }}>
             <Typography sx={{ fontSize: 10.5, color: 'text.secondary' }}>Total</Typography>
