@@ -15,6 +15,10 @@ FJL specifics vs the airline harnesses (wm_/pw_/da_tuning_sim.py):
     holes; a pair whose captures are more than MAX_GAP_DAYS apart (the
     Feb->May jump, 05-07->05-14) is reported but kept OUT of the steady-state
     average, because a ten-week jump is not what a daily feed produces;
+  * which captures are complete is decided by the evaluator's OWN guard
+    (evaluator._complete_captures — for a ferry tenant the per-feed check), so
+    the pairs simulated are exactly the pairs a backfill would evaluate. Nine
+    of the 62 dev captures drop at least one daily feed and are skipped;
   * stops_disadvantage does not exist for a ferry feed (no stop counts), so the
     four FJL families are simulated: undercut_position, service_gap,
     comp_price_move, comp_price_threshold;
@@ -194,9 +198,10 @@ def main():
         caps_desc = q.recent_cap_dates(db, CODE, limit=400)
         counts = q.capture_row_counts(db, CODE, caps_desc)
         med = statistics.median(counts.values())
-        floor = evaluator.COMPLETENESS_RATIO * med
-        good = sorted(c for c in caps_desc if counts.get(c, 0) >= floor)
-        dropped = sorted(c for c in caps_desc if counts.get(c, 0) < floor)
+        # The evaluator's own guard, so these are the pairs a backfill would
+        # evaluate (a ferry capture that dropped a daily feed is skipped even
+        # when its row count clears the floor).
+        good, dropped = evaluator._complete_captures(db, CODE, sorted(caps_desc))
         pairs = list(zip(good[:-1], good[1:]))
         steady_mask = [(cur - prev).days <= MAX_GAP_DAYS for prev, cur in pairs]
         long_gaps = [f"{p}->{c}" for (p, c), ok in zip(pairs, steady_mask) if not ok]

@@ -783,6 +783,36 @@ def cfl_options(db: Session, tenant_code: str) -> tuple[list[str], list[str], in
     return routes, comps, horizon
 
 
+def cfl_feed_row_counts(
+    db: Session, tenant_code: str, cap_dates: list[date]
+) -> dict[date, dict[tuple[str, str, str, str], int]]:
+    """Rows per FEED — (org, dest, currency, operator) — per capture.
+
+    The ferry completeness guard's input (evaluator._cfl_judge). A ferry scrape
+    goes partial by dropping whole feeds, which a total row count cannot see,
+    so the guard needs the count broken down. Same scope as the loaders
+    (crossings, currency known), so a cruise or a Monday-only route can never
+    vote on whether the daily core arrived. A bound date array, exactly like
+    capture_row_counts, so the cap_date index serves it.
+    """
+    if not cap_dates:
+        return {}
+    view = resolve_view(tenant_code)
+    rows = db.execute(
+        text(f"""
+            SELECT cap_date, org, dest, currency, operator, count(*) AS n
+              FROM {view}
+             WHERE cap_date = ANY(CAST(:dates AS date[])){_CFL_SCOPE_SQL}
+             GROUP BY 1, 2, 3, 4, 5
+        """),
+        {"dates": [d.isoformat() for d in cap_dates]},
+    ).all()
+    out: dict[date, dict[tuple[str, str, str, str], int]] = {}
+    for r in rows:
+        out.setdefault(r.cap_date, {})[(r.org, r.dest, r.currency, r.operator)] = int(r.n)
+    return out
+
+
 def last_emitted_state(
     db: Session, tenant_id: str, scope_key: str, before: date
 ) -> str | None:

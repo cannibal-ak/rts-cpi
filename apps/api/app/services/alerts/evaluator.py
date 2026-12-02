@@ -31,14 +31,17 @@ queries.py hands them aggregates keyed by route-market ("Kristiansand-Hirtshals
 without a change to the grain logic here. What differs is confined to: the
 nouns in the messages (sailings, not departures/flights — _words below), a
 payload marker the UI keys its wording on, stops_disadvantage never running,
-and the price line refusing a route-market whose currency is not the rule's.
-For every airline tenant each of those is a no-op and the strings are the ones
-this module always produced.
+the price line refusing a route-market whose currency is not the rule's, and
+the completeness guard judging a ferry capture per FEED (see "Ferry
+completeness" below) because a ferry scrape goes partial by dropping whole
+feeds. For every airline tenant each of those is a no-op and the strings are
+the ones this module always produced.
 """
 from __future__ import annotations
 
 import json
 import logging
+from collections import Counter
 from dataclasses import dataclass, field, asdict, replace
 from datetime import date, datetime, time, timezone
 from typing import Any
@@ -186,6 +189,8 @@ def _complete_captures(
     """
     if not caps:
         return [], []
+    if source_kind(tenant_code) == SOURCE_CFL:
+        return _cfl_complete_captures(db, tenant_code, caps)
     counts = q.capture_row_counts_since(db, tenant_code, caps[0])
     present = [counts[c] for c in caps if c in counts]
     if not present:
@@ -228,6 +233,9 @@ def is_complete(db: Session, tenant_code: str, cap_date: date) -> tuple[bool, in
     also poisons the position rules, whose state ledger IS the event table — a
     phantom 'cheapest' row makes the next real capture emit a spurious loss.
     """
+    if source_kind(tenant_code) == SOURCE_CFL:
+        ok, rows, floor, _missing = _cfl_is_complete(db, tenant_code, cap_date)
+        return ok, rows, floor
     recent = q.recent_cap_dates(
         db, tenant_code, limit=COMPLETENESS_SAMPLE + 1, before=cap_date)
     counts = q.capture_row_counts(db, tenant_code, recent[:COMPLETENESS_SAMPLE])
@@ -257,6 +265,8 @@ def choose_baseline(
     hook passes `job.file_date`, so re-ingesting an older file would have
     evaluated to nothing at all, quietly.
     """
+    if source_kind(tenant_code) == SOURCE_CFL:
+        return _cfl_choose_baseline(db, tenant_code, cap_date, summary)
     recent = q.recent_cap_dates(
         db, tenant_code, limit=COMPLETENESS_SAMPLE + 5, before=cap_date)
     if not recent:
@@ -282,6 +292,153 @@ def choose_baseline(
             tenant_code, candidate, n, floor,
         )
     return None
+
+
+# ─────────────────────────────────────────────────────────────
+# Ferry completeness (source kind 'cfl')
+# ─────────────────────────────────────────────────────────────
+#
+# The row-count floor above cannot see how a ferry capture goes partial. FJL's
+# feed is a block of rows per FEED -- (crossing, point-of-sale currency,
+# operator) -- and a bad scrape drops whole feeds. 2026-01-07 and 2026-02-11
+# lose four of the eighteen daily feeds and the floor catches them (~6,300 rows
+# against ~6,600), but 2026-01-09, 01-11, 02-04, 02-10, 02-17 and 02-20 each lose
+# ONE (~5% of the rows), and Monday's wide file adds up to ~6,000 rows of
+# Monday-only routes and cruises that pad the count: 2026-02-02 lost FIVE daily
+# feeds and still cleared the floor (6,959 against 6,670).
+#
+# A missing feed admitted as complete is read as a market fact. The position
+# and service-gap rules announce a phantom recovery on the dropout day and
+# re-fire the next (4 of the 16 events a backfill of the recommended
+# service_gap preset raised), and a partial capture taken as a BASELINE hides
+# real moves: Color Line's EUR raises on Hirtshals-Kristiansand and
+# Hirtshals-Larvik between 02-01 and 02-03 were never reported, because 02-03
+# was compared with 02-02, which did not carry those feeds.
+#
+# So a ferry capture is complete when (a) every REGULAR feed -- present in at
+# least CFL_FEED_PRESENCE of the captures it is judged against -- is present,
+# and (b) the rows on the regular feeds clear the same COMPLETENESS_RATIO floor.
+# A Monday-only feed is never regular, so a Monday is judged on its daily core
+# like any other day. Over FJL's 62 dev captures this refuses exactly the nine
+# with a dropped feed. A feed that ends for good stops being regular after four
+# captures (it then appears in fewer than seven of the trailing ten), so the
+# guard heals itself; until then those captures are refused like any partial
+# one. Airline tenants never reach any of this.
+CFL_FEED_PRESENCE = 0.70
+
+
+def _cfl_judge(
+    feeds: dict[date, dict[tuple, int]], sample: list[date], cap: date,
+) -> tuple[bool, int, float, list[tuple]]:
+    """(ok, rows on regular feeds, floor, regular feeds missing) for one capture.
+
+    `feeds` is queries.cfl_feed_row_counts output; `sample` the captures the
+    verdict is relative to (it may include `cap` itself, exactly as the airline
+    floor's sample does in choose_baseline and _complete_captures).
+    """
+    present = [s for s in sample if feeds.get(s)]
+    mine = feeds.get(cap, {})
+    if not present:
+        return True, sum(mine.values()), 0.0, []      # nothing to judge against
+    seen = Counter(k for s in present for k in feeds[s])
+    regular = {k for k, n in seen.items() if n >= CFL_FEED_PRESENCE * len(present)}
+    core = sorted(sum(feeds[s].get(k, 0) for k in regular) for s in present)
+    floor = core[len(core) // 2] * COMPLETENESS_RATIO
+    rows = sum(mine.get(k, 0) for k in regular)
+    missing = sorted(k for k in regular if not mine.get(k))
+    return (rows >= floor and not missing), rows, floor, missing
+
+
+def _cfl_feeds_phrase(missing: list[tuple]) -> str:
+    """'Hirtshals-Kristiansand DKK Color Line and 2 more' for notes and logs."""
+    shown = [f"{o}-{d} {c} {op}" for o, d, c, op in missing[:2]]
+    more = len(missing) - len(shown)
+    return ", ".join(shown) + (f" and {more} more" if more > 0 else "")
+
+
+def _cfl_is_complete(
+    db: Session, tenant_code: str, cap_date: date,
+) -> tuple[bool, int, float, list[tuple]]:
+    """is_complete for a ferry tenant: the trailing sample, judged per feed."""
+    recent = q.recent_cap_dates(
+        db, tenant_code, limit=COMPLETENESS_SAMPLE + 1, before=cap_date)
+    sample = recent[:COMPLETENESS_SAMPLE]
+    feeds = q.cfl_feed_row_counts(db, tenant_code, sample + [cap_date])
+    return _cfl_judge(feeds, sample, cap_date)
+
+
+def _cfl_choose_baseline(
+    db: Session, tenant_code: str, cap_date: date, summary: EvalSummary
+) -> date | None:
+    """choose_baseline for a ferry tenant — same walk, per-feed verdict."""
+    recent = q.recent_cap_dates(
+        db, tenant_code, limit=COMPLETENESS_SAMPLE + 5, before=cap_date)
+    if not recent:
+        return None
+    sample = recent[:COMPLETENESS_SAMPLE]
+    feeds = q.cfl_feed_row_counts(db, tenant_code, sample)
+    if not feeds:
+        return recent[0]
+    for candidate in recent:
+        # Membership of the SAMPLE, not of `feeds`: a sampled capture with no
+        # crossing rows at all (a cruise-only file) is absent from `feeds` and
+        # must be judged -- and refused -- not trusted.
+        if candidate not in sample:        # outside the sampled window; trust it
+            return candidate
+        ok, rows, floor, missing = _cfl_judge(feeds, sample, candidate)
+        if ok:
+            return candidate
+        summary.captures_skipped_incomplete += 1
+        logger.info(
+            "ALERT_EVAL_SKIP_INCOMPLETE tenant=%s cap_date=%s rows=%s floor=%.0f "
+            "missing_feeds=%s",
+            tenant_code, candidate, rows, floor, len(missing),
+        )
+    return None
+
+
+def _cfl_complete_captures(
+    db: Session, tenant_code: str, caps: list[date]
+) -> tuple[list[date], list[date]]:
+    """_complete_captures for a ferry tenant: each capture against the
+    COMPLETENESS_SAMPLE captures before it — exactly the verdict is_complete
+    gives the live path, so a backfill and the beat agree on every day.
+
+    Trailing rather than whole-window on purpose: a feed that ends for good
+    stops being regular four captures later, where a whole-window presence
+    test would keep demanding it and refuse every later capture of a long
+    backfill.
+    """
+    lead = q.recent_cap_dates(
+        db, tenant_code, limit=COMPLETENESS_SAMPLE, before=min(caps))
+    timeline = sorted(set(lead) | set(caps))
+    feeds = q.cfl_feed_row_counts(db, tenant_code, timeline)
+    keep, skip = [], []
+    for c in caps:
+        # Every capture is judged, including one absent from `feeds` (no
+        # crossing rows at all): it carries none of the regular feeds.
+        i = timeline.index(c)
+        sample = timeline[max(0, i - COMPLETENESS_SAMPLE):i]
+        ok, rows, floor, missing = _cfl_judge(feeds, sample, c)
+        if ok:
+            keep.append(c)
+        else:
+            skip.append(c)
+            logger.info(
+                "ALERT_BACKFILL_SKIP_INCOMPLETE tenant=%s cap_date=%s rows=%s "
+                "floor=%.0f missing_feeds=%s",
+                tenant_code, c, rows, floor, len(missing),
+            )
+    return keep, skip
+
+
+def _cfl_incomplete_note(db: Session, tenant_code: str, cap_date: date) -> str:
+    """evaluate_latest's refusal note for a ferry capture, naming dropped feeds."""
+    _ok, rows, floor, missing = _cfl_is_complete(db, tenant_code, cap_date)
+    gone = (f"; {len(missing)} regular feed(s) missing: {_cfl_feeds_phrase(missing)}"
+            if missing else "")
+    return (f"capture {cap_date} is still incomplete ({rows} rows on its regular "
+            f"feeds against a floor of {floor:.0f}{gone}); leaving it for a later run")
 
 
 # ─────────────────────────────────────────────────────────────
@@ -1166,6 +1323,10 @@ def evaluate_latest(
             f"capture {cur} is still incomplete ({rows} rows against a floor of "
             f"{floor:.0f}); leaving it for a later run"
         )
+        if source_kind(tenant_code) == SOURCE_CFL:
+            # A ferry capture can clear the row floor and still be refused for a
+            # dropped feed; say which, rather than "N rows against a floor < N".
+            summary.note = _cfl_incomplete_note(db, tenant_code, cur)
         logger.info(
             "ALERT_EVAL_SKIP_PARTIAL_CURRENT tenant=%s cap_date=%s rows=%s floor=%.0f",
             tenant_code, cur, rows, floor,
