@@ -143,6 +143,10 @@ export const AVAILABILITY_LABELS: Record<'sold_out' | 'not_on_sale', string> = {
  * beyond 45. The two are different columns from different datasets that merely
  * share a unit — so applying the filter here has a ceiling the user has to be
  * told about, rather than silently dropping a third of the fares.
+ *
+ * Airline dashboards only. FJL's Days Left filter targets days_left on its
+ * own fares dataset — the same travel_date − cap_date the ferry price points
+ * carry as dbd — so it has no ceiling to warn about.
  */
 export const DAYS_LEFT_MAX = 45;
 
@@ -222,9 +226,44 @@ export const DEP_TIME_MAX = 1439;
  * on WinAir's live data, the longest derivable duration is exactly 23:59 —
  * the wrap ceiling. Offering a 36-hour range would imply we can tell a 30-hour
  * itinerary from a 6-hour one; we cannot.
+ *
+ * Airline data only — ferry sailings (FJL) have a real ceiling well past
+ * 24h; see FERRY_DURATION_MAX.
  */
 export const DURATION_MIN = 0;
 export const DURATION_MAX = 1440;
+
+/**
+ * Duration slider ceiling for ferry sailings (FJL), in minutes: 48h.
+ *
+ * Unlike the airline feeds, the ferry view stores duration_min itself, with
+ * the midnight rollover already corrected, so a long sailing is a measured
+ * fact rather than a wrap-around guess. Measured on FJL's dev data: crossings
+ * 145–325 min, overnight sailings 660–1080, cruises up to 2820 (47h) — so the
+ * airline 24h ceiling would hide every cruise. 48h is the next whole day.
+ */
+export const FERRY_DURATION_MAX = 2880;
+
+/**
+ * Arrival clock with a day marker for ferry sailings, e.g. "09:30 (+1)".
+ *
+ * Overnight crossings and cruises arrive on a later day, which arr_time alone
+ * cannot say. The ferry view's duration_min is rollover-corrected, so
+ * departure + duration does — but only when it agrees with the arrival clock;
+ * if the two disagree the bare clock is returned rather than a day marker the
+ * data does not support.
+ */
+export function formatArrival(
+  depTime: string | null, durationMin: number | null, arrTime: string | null,
+): string {
+  const clock = formatClock(arrTime);
+  const dep = clockToMinutes(depTime);
+  const arr = clockToMinutes(arrTime);
+  if (!clock || dep === null || arr === null || durationMin === null || durationMin < 0) return clock;
+  if ((dep + durationMin) % 1440 !== arr) return clock;
+  const days = Math.floor((dep + durationMin) / 1440);
+  return days > 0 ? `${clock} (+${days})` : clock;
+}
 
 /** "6 days ago" / "today" / "yesterday", from a capture date. */
 export function formatSeen(capDate: string): string {

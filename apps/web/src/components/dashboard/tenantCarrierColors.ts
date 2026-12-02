@@ -115,12 +115,36 @@ const DA_CARRIERS: CarrierColorTable = {
   fallbacks: ['#7C3AED', '#B45309'],
 };
 
+/**
+ * Fjord Line (FJL): the "carriers" are ferry OPERATORS, keyed by the exact
+ * operator names vw_cfl_fjl_fares emits (and the cfl price-points endpoint
+ * returns as `airline`). Fjord Line is the logo red (fjlTheme BANNER_BG);
+ * Color Line moves off red to blue so the competitor never reads as the host
+ * (decision D2). Mirror of dashboard 10's label_colors — change both or
+ * neither (docs/fjl-palette.md section 2).
+ *
+ * Fallbacks only colour an operator the view could not name (it then emits
+ * the website domain). Violet passes the palette validator in legend order;
+ * slate is the deliberate grey-reading neutral for anything past that. No
+ * red-family fallback: nothing may impersonate Fjord Line.
+ */
+const FJL_CARRIERS: CarrierColorTable = {
+  known: {
+    'Fjord Line': '#D7002B',
+    'Color Line': '#2A78D6',
+    'Go Nordic': '#1BAF7A',
+    DFDS: '#C08A00',
+  },
+  fallbacks: ['#7C3AED', '#64748B'],
+};
+
 /** Tenants with their own carrier tables. Absent tenants get WinAir's. */
 const CARRIERS_BY_TENANT: Record<string, CarrierColorTable> = {
   '5l': LIAT_CARRIERS,
   jy: JY_CARRIERS,
   pw: PW_CARRIERS,
   da: DA_CARRIERS,
+  fjl: FJL_CARRIERS,
 };
 
 /** The carrier table for a tenant slug; WinAir's when the tenant has none. */

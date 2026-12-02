@@ -1,7 +1,7 @@
 import { Box, Slider, Typography, Tooltip } from '@mui/material';
 import { alpha } from '@mui/material/styles';
 import {
-  formatDuration, DEP_TIME_MIN, DEP_TIME_MAX, DURATION_MIN, DURATION_MAX,
+  formatDuration, DEP_TIME_MIN, DEP_TIME_MAX, DURATION_MIN, DURATION_MAX, FERRY_DURATION_MAX,
 } from './priceChartTheme';
 import { useBrandedChrome } from '../tenantChrome';
 
@@ -9,6 +9,8 @@ export type Range = [number, number];
 
 export const FULL_DEP_RANGE: Range = [DEP_TIME_MIN, DEP_TIME_MAX];
 export const FULL_DURATION_RANGE: Range = [DURATION_MIN, DURATION_MAX];
+/** FJL's duration axis: sailings run past 24h (see FERRY_DURATION_MAX). */
+export const FULL_FERRY_DURATION_RANGE: Range = [DURATION_MIN, FERRY_DURATION_MAX];
 
 /** Is this range narrower than the whole axis, i.e. actually filtering? */
 export function isNarrowed(value: Range, full: Range): boolean {

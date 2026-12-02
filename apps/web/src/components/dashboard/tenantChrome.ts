@@ -27,6 +27,7 @@ import * as dreamair from './dreamairTheme';
 import * as liat from './liatTheme';
 import * as jy from './jyTheme';
 import * as pw from './pwTheme';
+import * as fjl from './fjlTheme';
 
 /**
  * The token bundle, with the hex literals widened to `string`.
@@ -52,11 +53,19 @@ export const LIAT_CHROME: TenantChrome = liat;
 export const JY_CHROME: TenantChrome = jy;
 /** Precision Air forest green + sea-foam grey, dark-gold chosen accent. */
 export const PW_CHROME: TenantChrome = pw;
+/** Fjord Line logo red + WinAir's teal-grey card, verbatim (docs/fjl-palette.md). */
+export const FJL_CHROME: TenantChrome = fjl;
 
 /**
  * Tenant slugs that have their own chrome. A tenant absent from here is
  * unbranded and its callers fall back to the MUI theme, which is what
  * `isWmTenant ? BANNER_BG : undefined` used to express.
+ *
+ * Being listed here is also what puts a dashboard in the WinAir family on
+ * DashboardViewerPage (its `isWinair` is `chrome !== null`): tab bar, top
+ * filter bar and Latest Prices. FJL joined 2026-12-02; deleting its row puts
+ * FJL's dashboard page back on the pre-WinAir layout (re-add 'FJL' to
+ * KPI_ROW_TENANTS there to bring its KPI tiles back too).
  */
 const CHROME_BY_TENANT: Record<string, TenantChrome> = {
   wm: WINAIR_CHROME,
@@ -64,6 +73,7 @@ const CHROME_BY_TENANT: Record<string, TenantChrome> = {
   '5l': LIAT_CHROME,
   jy: JY_CHROME,
   pw: PW_CHROME,
+  fjl: FJL_CHROME,
 };
 
 /** The chrome for a tenant slug, or null if that tenant is unbranded. */
