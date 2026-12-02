@@ -50,10 +50,17 @@ HOUSE PATTERN (parity_pw_rebuild.py)
   --verify    read-only: re-validates the created objects and proves every
               pre-existing protected row is byte-identical to the pre-apply
               digest stored in the marker table.
-  --revert    deletes exactly the rows recorded in the marker (authorizer:
-              DELETE on those tables only, no UPDATE/INSERT), proves the rest
-              is byte-identical, drops the marker. The .bak stays as the
-              nuclear option.
+  --revert    a revert is a write too, so it first takes its own timestamped
+              IST copy of superset.db (+ JSON of dashboards 2, 6 and the FJL
+              dashboard). It REFUSES (nothing deleted) while any row it did
+              not create references the created objects -- e.g. a chart added
+              to the dashboard in the Superset UI -- because deleting only the
+              recorded rows would leave that row dangling, and SQLite re-uses
+              ids, so a later --apply would inherit it and fail verification.
+              Otherwise it deletes exactly the rows recorded in the marker
+              (authorizer: DELETE on those tables only, no UPDATE/INSERT),
+              proves the rest is byte-identical, drops the marker. The .bak
+              files stay as the nuclear option.
   --check-charts TOKEN_FILE [--currency NOK] [--cap-date 2026-05-22]
               every chart on the new dashboard through Superset's REST
               /api/v1/chart/data with a guest token READ FROM A FILE
@@ -1284,11 +1291,11 @@ def print_summary(ctx):
 # backups
 # ---------------------------------------------------------------------------
 
-def export_meta(cur):
+def export_meta(cur, dash_ids=(FJL_LEGACY_DASH, SRC_DASH), purpose=None):
     out = {"exported_at_ist": _ist_stamp(), "script": "fjl_dash10_provision.py",
-           "purpose": "copy of dashboards 2 and 6 taken before dashboard 10 was created",
+           "purpose": purpose or "copy of dashboards 2 and 6 taken before dashboard 10 was created",
            "dashboards": {}}
-    for did in (FJL_LEGACY_DASH, SRC_DASH):
+    for did in dash_ids:
         d = {k: jsonable(v) for k, v in fetch_row(cur, "dashboards", did).items()}
         d["uuid_str"] = uuid_str(bytes.fromhex(d["uuid"])) if isinstance(d["uuid"], str) else None
         links = [r[0] for r in cur.execute(
@@ -1303,7 +1310,7 @@ def export_meta(cur):
     return out
 
 
-def take_backups(con, tag):
+def take_backups(con, tag, dash_ids=(FJL_LEGACY_DASH, SRC_DASH), purpose=None):
     os.makedirs(BACKUP_DIR, exist_ok=True)
     stamp = _ist_stamp()
     bak = os.path.join(BACKUP_DIR, "superset.db.bak.%s_IST.%s" % (stamp, tag))
@@ -1312,12 +1319,13 @@ def take_backups(con, tag):
         con.backup(dst)
     finally:
         dst.close()
-    meta = export_meta(con.cursor())
-    mpath = os.path.join(BACKUP_DIR, "dash2_dash6_meta.%s_IST.%s.json" % (stamp, tag))
+    meta = export_meta(con.cursor(), dash_ids, purpose)
+    mpath = os.path.join(BACKUP_DIR, "%s_meta.%s_IST.%s.json" % (
+        "_".join("dash%d" % d for d in dash_ids), stamp, tag))
     with open(mpath, "w", encoding="utf-8") as fh:
         json.dump(meta, fh, ensure_ascii=False, indent=1)
     print("full DB backup : %s (%d bytes)" % (bak, os.path.getsize(bak)))
-    print("dash 2/6 JSON  : %s (%d bytes)" % (mpath, os.path.getsize(mpath)))
+    print("dashboard JSON : %s (%d bytes)" % (mpath, os.path.getsize(mpath)))
     return bak, mpath
 
 
@@ -1498,6 +1506,68 @@ def verify_mode():
         con.close()
 
 
+# Rows that point at a created object. If one of them was NOT created by
+# --apply (another writer added it later), deleting only the recorded rows
+# would leave it dangling -> --revert refuses. (table, key, where, binds)
+REF_CHECKS = [
+    ("dashboard_slices", "id", "dashboard_id = ?", "dash"),
+    ("dashboard_slices", "id", "slice_id IN (%s)", "slices"),
+    ("dashboard_user", "id", "dashboard_id = ?", "dash"),
+    ("dashboard_roles", "id", "dashboard_id = ?", "dash"),
+    ("embedded_dashboards", "uuid", "dashboard_id = ?", "dash"),
+    ("slice_user", "id", "slice_id IN (%s)", "slices"),
+    ("slices", "id", "datasource_type = 'table' AND datasource_id IN (%s)", "tables"),
+    ("table_columns", "id", "table_id IN (%s)", "tables"),
+    ("sql_metrics", "id", "table_id IN (%s)", "tables"),
+    ("sqlatable_user", "id", "table_id IN (%s)", "tables"),
+    ("report_schedule", "id", "dashboard_id = ?", "dash"),
+    ("report_schedule", "id", "chart_id IN (%s)", "slices"),
+    ("rls_filter_tables", "id", "table_id IN (%s)", "tables"),
+]
+# Harmless pointers (a favourite star, a tag): reported, never blocking.
+NOTE_CHECKS = [
+    ("favstar", "id", "class_name = 'Dashboard' AND obj_id = ?", "dash"),
+    ("favstar", "id", "class_name = 'slice' AND obj_id IN (%s)", "slices"),
+    ("tagged_object", "id", "object_type = 'dashboard' AND object_id = ?", "dash"),
+    ("tagged_object", "id", "object_type = 'chart' AND object_id IN (%s)", "slices"),
+    ("tagged_object", "id", "object_type = 'dataset' AND object_id IN (%s)", "tables"),
+]
+
+
+def _unrecorded_refs(cur, created, dash_id, checks):
+    """Rows matching `checks` that the marker does NOT record as created."""
+    mine = {t: {str(k).lower() for k in v} for t, v in created.items()}
+    bind = {"dash": [dash_id],
+            "slices": [int(x) for x in created.get("slices", [])],
+            "tables": [int(x) for x in created.get("tables", [])]}
+    found = []
+    for table, key, where, kind in checks:
+        args = bind[kind]
+        if not args or cur.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                                   (table,)).fetchone() is None:
+            continue
+        if "%s" in where:
+            where = where % ",".join("?" * len(args))
+        for (k,) in cur.execute('SELECT "%s" FROM "%s" WHERE %s' % (key, table, where), args):
+            k = k.hex() if isinstance(k, (bytes, bytearray)) else str(k)
+            if k.lower() not in mine.get(table, set()):
+                found.append("%s %s=%s" % (table, key, k))
+    return sorted(set(found))
+
+
+def _refuse_if_referenced(cur, created, dash_id):
+    notes = _unrecorded_refs(cur, created, dash_id, NOTE_CHECKS)
+    if notes:
+        print("  note (left as they are, harmless): %s" % notes)
+    foreign = _unrecorded_refs(cur, created, dash_id, REF_CHECKS)
+    expect(not foreign,
+           "%d row(s) that --apply did NOT create reference the FJL dashboard / its slices / "
+           "its datasets: %s. --revert deletes only what --apply created, so these would be left "
+           "dangling (and inherited by a later --apply). Remove them first -- e.g. take the chart "
+           "off the dashboard in Superset -- or restore a .bak; nothing was deleted."
+           % (len(foreign), foreign))
+
+
 def revert():
     con = sqlite3.connect(DB, isolation_level=None, timeout=30)
     cur = con.cursor()
@@ -1505,8 +1575,15 @@ def revert():
     try:
         m = _load_marker(cur)
         created = m["created"]
+        dash_id = m["meta"]["dash_id"]
+        _refuse_if_referenced(cur, created, dash_id)      # fail fast, before any backup
+        # A revert is a write: timestamped IST copy first, as --apply does.
+        take_backups(con, "fjldash10revert", (FJL_LEGACY_DASH, SRC_DASH, dash_id),
+                     "copy of dashboards 2, 6 and %d taken before --revert removed %d"
+                     % (dash_id, dash_id))
         con.set_authorizer(guard)
         cur.execute("BEGIN IMMEDIATE")
+        _refuse_if_referenced(cur, created, dash_id)      # again, under the write lock
         guard.phase = "revert"
         order = [("dashboard_slices", "id"), ("embedded_dashboards", "uuid"),
                  ("dashboard_user", "id"), ("dashboard_roles", "id"), ("slice_user", "id"),
