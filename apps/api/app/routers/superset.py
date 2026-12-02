@@ -189,10 +189,10 @@ DASHBOARDS = {
     "3": {
         "title": "Cruise/Ferry CPI Dashboard",
         # Fjord Line joined the WinAir family 2026-12-02 (docs/fjl-winair-spec.md):
-        # Superset dashboard 10, built by scripts/superset/fjl_dash10_provision.py
-        # in WinAir's layout (TABS-fjlTopNav, eight filter_select filters).
-        # These uuids are DEV values; prod mints its own and its deploy must
-        # carry prod's.
+        # Superset dashboard 9 on PROD (dev = 10), built by
+        # scripts/superset/fjl_dash10_provision.py in WinAir's layout
+        # (TABS-fjlTopNav, eight filter_select filters).
+        # PROD uuids -- this Superset instance's dashboard 9 rows, not dev's.
         #
         # ROLLBACK: dashboard 2 and its datasets/slices were never modified, so
         # restoring these three values (and dropping hidden_filter_columns,
@@ -200,9 +200,9 @@ DASHBOARDS = {
         #   "superset_id": 2,
         #   "uuid": "fed83fe0-2080-4c00-b568-dfe150e64cd9",
         #   "embedded_uuid": "f22acf01-088c-4110-8be3-191bb4a44613",
-        "superset_id": 10,                                         # Superset ID=10
-        "uuid": "0b5df813-f73d-4bfc-89ff-a45945404615",
-        "embedded_uuid": "4d787cb0-f24d-4bdd-864f-0a85cb705de1",
+        "superset_id": 9,                                          # Superset ID=9 (prod)
+        "uuid": "1936e14d-166e-44c5-9667-53c70dc4d6af",
+        "embedded_uuid": "968d7a85-1ebb-4bb8-9910-ae31878c9faa",
         "domain": "cfl",
         "tenant": "FJL",
         # WinAir's canonical suppressions minus the two velocity filters FJL
@@ -369,7 +369,7 @@ TENANT_CAPDATE_ONLY_TABLES = {
         "FJL Pricing — Fare by Dep Date (Aggregated)",
         "FJL Pricing — Fare by Cap Date (Aggregated)",
         "FJL Pricing — Fare Monitor (Row-Level)",
-        # dashboard 10 (WinAir layout)
+        # dashboard 9 on prod / 10 on dev (WinAir layout)
         "fjl_all_operators_fares",
         "fjl_pricing_recommendations",
     ],

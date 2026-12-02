@@ -1,4 +1,4 @@
-"""Guest-token RLS rules: FJL (registry "3" -> Superset dashboard 10) vs the
+"""Guest-token RLS rules: FJL (registry "3" -> WinAir-style dashboard) vs the
 airline tenants.
 
 Same conventions as test_jy_filter_config.py: the async handler is invoked
@@ -147,10 +147,10 @@ def _fjl_expected(date_clause, currency):
 # ── Registry ─────────────────────────────────────
 
 
-def test_registry_3_is_fjl_on_dashboard_10():
+def test_registry_3_is_fjl_on_winair_dashboard():
     dash = ss.DASHBOARDS["3"]
     assert dash["tenant"] == "FJL"
-    assert dash["superset_id"] == 10
+    assert dash["superset_id"] == 9  # prod's WinAir-style FJL dashboard (dev = 10)
     assert dash["title"] == "Cruise/Ferry CPI Dashboard"
     assert dash["hidden_filter_columns"] == {
         "airline", "dtd_bucket", "price_status", "recommendation", "lowest_competitor",
@@ -168,7 +168,7 @@ def test_fjl_date_and_currency(superset_stub):
     minted, _ = superset_stub
     out = _mint("3", "FJL", cap_date_eq="2026-05-22", currency="dkk")
     assert out["token"] == "stub-token-not-a-jwt"
-    assert minted[0]["dashboard_id"] == 10
+    assert minted[0]["dashboard_id"] == ss.DASHBOARDS["3"]["superset_id"]
     assert minted[0]["rls"] == _fjl_expected("cap_date = '2026-05-22'", "DKK")
 
 
