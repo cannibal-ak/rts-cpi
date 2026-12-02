@@ -17,8 +17,15 @@
 import type { ModuleCode, UserRole } from '../types';
 import type { TenantSession } from '../types';
 
-/** Tenants with the alerts UI switched on: DreamAir, Liat Air, WinAir, interCaribbean, Precision Air, Sky Airways (Altitude demo). */
-export const ALERTS_MODULES: ModuleCode[] = ['airline_da', 'airline_5l', 'airline_wm', 'airline_jy', 'airline_pw', 'airline_alt'];
+/** Tenants with the alerts UI switched on: DreamAir, Liat Air, WinAir, interCaribbean, Precision Air, Sky Airways (Altitude demo), Fjord Line (ferry). */
+export const ALERTS_MODULES: ModuleCode[] = ['airline_da', 'airline_5l', 'airline_wm', 'airline_jy', 'airline_pw', 'airline_alt', 'cfl_fjl'];
+
+/**
+ * Ferry tenants among them. Their alerts are per ROUTE-MARKET — the route
+ * string carries its currency, "Kristiansand-Hirtshals (NOK)" — and they read
+ * "sailings" where airlines read "departures"; there is no stops rule.
+ */
+export const FERRY_ALERTS_MODULES: ModuleCode[] = ['cfl_fjl'];
 
 export const ALERTS_VIEW_ROLES: UserRole[] = ['TENANT_ADMIN', 'TENANT_USER'];
 export const ALERTS_ADMIN_ROLES: UserRole[] = ['TENANT_ADMIN'];
@@ -39,4 +46,9 @@ export function alertsEnabledFor(session: TenantSession): boolean {
 export function canEditAlertRules(session: TenantSession): boolean {
   return alertsEnabledFor(session)
     && session.user.roles.some(r => (ALERTS_ADMIN_ROLES as string[]).includes(r));
+}
+
+/** Whether this session's alerts are a ferry feed's (wording, money units). */
+export function isFerryAlertsSession(session: TenantSession): boolean {
+  return FERRY_ALERTS_MODULES.some(m => session.enabled_modules.includes(m));
 }

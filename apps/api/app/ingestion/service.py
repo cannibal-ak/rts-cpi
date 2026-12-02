@@ -531,6 +531,29 @@ class IngestionService:
                         "ALERT_EVAL_DISPATCH_FAILED job=%s tenant=%s",
                         job.id, job.tenant_code, exc_info=True,
                     )
+            elif (job.domain or "").upper() == "CFL":
+                # The same dispatch for a ferry tenant's CFL file (FJL), under
+                # the same five rules. Only a tenant alerting reads as a ferry
+                # source gets one — any other CFL job dispatches nothing — and
+                # the task still enforces the env allow-list and the
+                # tenant_feature flag, so a tenant that has not switched
+                # alerting on is a logged skip, never an evaluation.
+                try:
+                    from app.services.alerts.views import SOURCE_CFL, source_kind
+
+                    if source_kind(job.tenant_code) == SOURCE_CFL:
+                        from app.tasks.alerts_eval import evaluate_tenant_task
+
+                        evaluate_tenant_task.apply_async(
+                            args=[str(job.tenant_id), job.tenant_code,
+                                  job.file_date.isoformat() if job.file_date else None],
+                            countdown=5,
+                        )
+                except Exception:
+                    logging.getLogger("uvicorn.error").warning(
+                        "ALERT_EVAL_DISPATCH_FAILED job=%s tenant=%s",
+                        job.id, job.tenant_code, exc_info=True,
+                    )
 
             return CommitResult(
                 job=job,

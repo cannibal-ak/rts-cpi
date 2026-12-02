@@ -27,7 +27,7 @@ import PageHeader from '../../components/common/PageHeader';
 import AlertEventRow from '../../components/alerts/AlertEventRow';
 import { useAlerts } from '../../context/AlertsContext';
 import { useSession } from '../../context/SessionContext';
-import { canEditAlertRules } from '../../alerts/alertsAccess';
+import { canEditAlertRules, isFerryAlertsSession } from '../../alerts/alertsAccess';
 import { useTenantChrome } from '../../components/dashboard/tenantChrome';
 import type { AlertEvent, AlertSeverity } from '../../types';
 import AlertsTabs from './AlertsTabs';
@@ -49,12 +49,30 @@ const RULE_LABELS: Record<string, string> = {
 const FALLBACK_TYPE_OPTIONS = Object.entries(RULE_LABELS)
   .map(([key, label]) => ({ key, label }));
 
+// A ferry feed has no stop counts, so its tenant never has a stops rule.
+const FERRY_FALLBACK_TYPE_OPTIONS = FALLBACK_TYPE_OPTIONS
+  .filter(o => o.key !== 'stops_disadvantage');
+
+// The page's two sentences, per feed. The airline pair is the original text.
+const COPY = {
+  airline: {
+    subtitle: 'Competitor price moves, our position, and where their network beats ours',
+    empty: "Alerts appear here when a competitor's fare moves past a threshold you've set, when we lose the cheapest position, when a competitor reaches a destination in fewer stops, or when we are not selling on days they are.",
+  },
+  ferry: {
+    subtitle: 'Competitor fare moves, our position, and sailings we are not selling',
+    empty: "Alerts appear here when a competitor's fare moves past a threshold you've set, when we lose the cheapest position on a route, or when we are not selling on sailing days they are.",
+  },
+};
+
 export default function AlertsPage() {
   const [params, setParams] = useSearchParams();
   const focusId = params.get('focus');
   const { session } = useSession();
   const chrome = useTenantChrome();
   const canEdit = canEditAlertRules(session);
+  const ferry = isFerryAlertsSession(session);
+  const copy = ferry ? COPY.ferry : COPY.airline;
   const { revision, markRead, markAllRead, unreadCount } = useAlerts();
 
   const [events, setEvents] = useState<AlertEvent[]>([]);
@@ -77,7 +95,8 @@ export default function AlertsPage() {
   // The Type filter's options, from /alerts/rules (open to every tenant
   // user): built-ins keep their category nouns, user-created rules appear
   // under their own names and drop out again when deleted.
-  const [typeOptions, setTypeOptions] = useState(FALLBACK_TYPE_OPTIONS);
+  const [typeOptions, setTypeOptions] = useState(
+    ferry ? FERRY_FALLBACK_TYPE_OPTIONS : FALLBACK_TYPE_OPTIONS);
 
   const focusRef = useRef<HTMLDivElement | null>(null);
 
@@ -186,7 +205,7 @@ export default function AlertsPage() {
         <EmptyState
           icon={<NotificationsOffOutlined sx={{ fontSize: 40 }} />}
           title="No alerts yet"
-          description="Alerts appear here when a competitor's fare moves past a threshold you've set, when we lose the cheapest position, when a competitor reaches a destination in fewer stops, or when we are not selling on days they are."
+          description={copy.empty}
           actionLabel={canEdit ? 'Configure alerts' : undefined}
           onAction={canEdit ? () => { window.location.href = '/alerts/settings'; } : undefined}
           accent={chrome?.BANNER_BG}
@@ -203,13 +222,13 @@ export default function AlertsPage() {
         />
       </Box>
     ));
-  }, [loading, error, events, filtersActive, selected, focusId, chrome, canEdit, load]);
+  }, [loading, error, events, filtersActive, selected, focusId, chrome, canEdit, load, copy]);
 
   return (
     <Box>
       <PageHeader
         title="Alerts"
-        subtitle="Competitor price moves, our position, and where their network beats ours"
+        subtitle={copy.subtitle}
         actions={
           <Button
             variant="outlined" size="small" disabled={unreadCount === 0}

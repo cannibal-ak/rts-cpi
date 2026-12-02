@@ -19,6 +19,9 @@ import {
 import VisibilityOutlined from '@mui/icons-material/VisibilityOutlined';
 
 import { api } from '../../api';
+import { useSession } from '../../context/SessionContext';
+import { isFerryAlertsSession } from '../../alerts/alertsAccess';
+import { routesCurrencyLabel } from '../../alerts/formatAlert';
 import TunableField, { parseNumberInput } from './TunableField';
 import type { AlertPreset, AlertPreview, AlertTunable } from '../../types';
 
@@ -32,6 +35,8 @@ interface Props {
 }
 
 export default function CreateAlertRuleDialog({ open, families, onClose, onCreated }: Props) {
+  const { session } = useSession();
+  const ferry = isFerryAlertsSession(session);
   const [familyKey, setFamilyKey] = useState<string>('');
   const [name, setName] = useState('');
   const [condition, setCondition] = useState<Record<string, unknown>>({});
@@ -124,6 +129,12 @@ export default function CreateAlertRuleDialog({ open, families, onClose, onCreat
 
   const scalar = family?.tunables.filter(t => t.type === 'number' || t.type === 'enum' || t.type === 'bool') ?? [];
   const multi = family?.tunables.filter(t => t.type === 'multiselect' && (t.options?.length ?? 0) > 0) ?? [];
+  // Ferry money fields are in the DRAFT's route currency — the family's own
+  // unit describes the built-in's routes, not the ones picked here.
+  const routeCurrency = ferry
+    ? routesCurrencyLabel(condition.routes,
+                          family?.tunables.find(t => t.key === 'routes')?.options)
+    : undefined;
 
   return (
     <Dialog open={open} onClose={submitting ? undefined : onClose} maxWidth="md" fullWidth>
@@ -166,6 +177,7 @@ export default function CreateAlertRuleDialog({ open, families, onClose, onCreat
                 <TunableField
                   key={t.key} tunable={t} value={condition[t.key]}
                   disabled={false} error={fieldError[t.key]} onChange={setField}
+                  routeCurrency={routeCurrency}
                 />
               ))}
             </Stack>

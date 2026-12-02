@@ -449,9 +449,87 @@ def get_preset(rule_key: str) -> Preset | None:
     return PRESETS.get(rule_key)
 
 
-def tunables_payload(preset: Preset) -> list[dict[str, Any]]:
-    """Serialise tunables for the API."""
-    return [
+# ─────────────────────────────────────────────────────────────
+# Per-source support and wording
+# ─────────────────────────────────────────────────────────────
+#
+# The families, condition models and evaluator are shared by every source. Two
+# things differ for a ferry feed (source kind 'cfl', FJL), and both live here
+# so the router and the evaluator read one table:
+#
+#   * what can be COMPUTED — a ferry feed publishes no stop counts, so
+#     stops_disadvantage has nothing to compare: it is hidden from the settings
+#     list, refused on create / activate / preview, and skipped by the
+#     evaluator;
+#   * the WORDS — sailings, not flights; operators, not airlines.
+#
+# Every function below returns the catalogue untouched for any other kind, so
+# the six airline tenants see exactly the text and tunables they always did.
+
+UNSUPPORTED_PRESETS: dict[str, frozenset[str]] = {
+    "cfl": frozenset({"stops_disadvantage"}),
+}
+
+
+def preset_supported(rule_key: str | None, kind: str) -> bool:
+    """Can a tenant of this source kind run this rule family at all?"""
+    return rule_key not in UNSUPPORTED_PRESETS.get(kind, frozenset())
+
+
+_CFL_DESCRIPTIONS: dict[str, str] = {
+    "undercut_position": (
+        "Our cheapest available fare on a route and sailing window fell "
+        "behind the competition, or recovered. Each currency is compared on "
+        "its own; fares are never converted."
+    ),
+    "comp_price_move": (
+        "A competitor's cheapest available fare on a route and sailing window "
+        "moved by more than the threshold since the previous capture, "
+        "compared in the fare's own currency."
+    ),
+    "comp_price_threshold": (
+        "A competitor's cheapest available fare crossed an absolute price you "
+        "set, in the currency of the routes you pick."
+    ),
+    "service_gap": (
+        "On several sailing days in a window we have no fare on sale -- no "
+        "sailing of ours listed, or a sailing with no fare -- while "
+        "competitors do."
+    ),
+}
+
+# (family, tunable key) -> the fields that read differently for a ferry feed.
+_CFL_TUNABLE_TEXT: dict[tuple[str, str], dict[str, Any]] = {
+    ("comp_price_move", "min_abs_move"): {
+        "help": "In each route's own currency; fares are never converted.",
+    },
+    ("comp_price_threshold", "value"): {
+        "help": "In the currency of the routes below.",
+    },
+    ("comp_price_threshold", "routes"): {
+        "help": "Routes on one price line must share a currency.",
+    },
+    ("service_gap", "min_competitors"): {"unit": "operators"},
+    ("service_gap", "include_sold_out"): {
+        "label": "Count days we sail but have no fare",
+    },
+}
+
+
+def preset_description(preset: Preset, kind: str) -> str:
+    """The family's description in the source's own words."""
+    if kind == "cfl":
+        return _CFL_DESCRIPTIONS.get(preset.rule_key, preset.description)
+    return preset.description
+
+
+def tunables_payload(preset: Preset, kind: str = "airline") -> list[dict[str, Any]]:
+    """Serialise tunables for the API.
+
+    `kind` only ever REWORDS (label / unit / help): ranges, types and keys are
+    the family's, because the condition model validating them is the same.
+    """
+    out = [
         {
             "key": t.key, "label": t.label, "type": t.type, "unit": t.unit,
             "min": t.min, "max": t.max, "step": t.step,
@@ -459,6 +537,10 @@ def tunables_payload(preset: Preset) -> list[dict[str, Any]]:
         }
         for t in preset.tunables
     ]
+    if kind == "cfl":
+        for t in out:
+            t.update(_CFL_TUNABLE_TEXT.get((preset.rule_key, t["key"]), {}))
+    return out
 
 
 def missing_requirements(preset: Preset, condition: dict[str, Any]) -> list[str]:
