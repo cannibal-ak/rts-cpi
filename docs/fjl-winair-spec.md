@@ -377,6 +377,37 @@ every prod compose command needs `--env-file .env.prod` and `--no-deps`;
 `.env.prod` `CPI_ALERTS_TENANT_CODES` += FJL; restart Superset after the
 config lands (bind-mount inode gotcha above); web = image rebuild.
 
+**Prod alerts for FJL (prod cherry-pick review, 2026-12-03).** The
+`docker-compose.yml` default in §7 is dev-only. Prod's api, worker and beat
+read `CPI_ALERTS_TENANT_CODES` from `.env.prod` (`env_file`; the prod compose
+has no such line), and that value does not list FJL. FJL's
+`tenant_feature.alerts` is off on prod, and its rule rows are the untuned
+airline defaults (comp_price_move and undercut_position active). Everything
+that evaluates runs in worker/beat: the evaluator and cfl loaders, the CFL
+ingestion dispatch (reached from `tasks/sftp_pull.py`) and the beat job
+`alerts-evaluate-all`. Prod's worker and beat were last recreated on
+2026-09-03 (image built from c35380f); later deploys recreated only api and
+web. In order:
+1. Back up `.env.prod`, append `,FJL` to `CPI_ALERTS_TENANT_CODES`; check by
+   name and membership only, never print the value.
+2. Recreate all three consumers of the new `cpi-api` image, not just api:
+   `docker compose -f docker-compose.prod.yml --env-file .env.prod up -d
+   --no-deps api worker beat` (plus web), then confirm that
+   `docker inspect -f '{{.Image}}' cpi-api-1 cpi-worker-1 cpi-beat-1` prints
+   one image id three times. Worker and beat jump from c35380f, so they also
+   pick up every worker-side change since then and the api image's pip set
+   (patch/minor bumps only; celery, kombu and redbeat unchanged).
+3. Owner approval and a row backup first. Set the four dev-tuned presets
+   above through the alerts API as FJL (the router gates on `is_alertable`
+   only, so this works while the flag is off), THEN set FJL
+   `tenant_feature.alerts` = true (tenant
+   `cc000000-0000-0000-0000-000000000001`). In that order, the next
+   15-minute beat tick never evaluates the airline defaults. Optional:
+   backfill and mark old events read, as on dev.
+If FJL alerts ship dark instead, record that decision: the Alerts page and
+bell appear for FJL as soon as api and web ship (`ALERTS_MODULES` gates on
+module + role), but nothing is evaluated.
+
 **Open follow-ups:** the airline fare-history sparkline (WM/DA/5L/JY/PW) never
 loads — one-line fix in PriceDetailCard.tsx, needs owner approval because it
 changes airline behaviour; sidebar selected-row contrast with Fjord Line red is
