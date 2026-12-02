@@ -22,6 +22,27 @@ export function unitAdornment(unit: string | null): string | null {
   return unit;
 }
 
+/** A money unit: the catalogue's 'currency', or the codes the server sends a
+ *  ferry tenant instead ('NOK', or 'DKK/EUR/NOK' for a rule spanning them). */
+function isMoneyUnit(unit: string | null): boolean {
+  return unit === 'currency' || /^[A-Z]{3}(\/[A-Z]{3})*$/.test(unit ?? '');
+}
+
+/**
+ * The adornment for a ferry (FJL) tenant, whose fares are per ROUTE-MARKET and
+ * never converted: a money field is in the currency of the routes picked —
+ * known from the draft while the user is still choosing — and otherwise in
+ * whatever the server says the rule spans. Never "USD". `routeCurrency`
+ * undefined means "not a ferry rule": the airline adornment, unchanged.
+ */
+export function moneyAdornment(
+  unit: string | null, routeCurrency: string | null | undefined,
+): string | null {
+  if (routeCurrency === undefined || !isMoneyUnit(unit)) return unitAdornment(unit);
+  if (routeCurrency) return routeCurrency;
+  return unit === 'currency' ? 'route currency' : unit;
+}
+
 /** Client-side check against the server-supplied range. `commit: false` means
  *  keep the keystroke on screen but do not save it — blocking beats reverting
  *  mid-keystroke, which would fight the user's typing. */
@@ -48,9 +69,15 @@ interface Props {
   disabled: boolean;
   error?: string;
   onChange: (tunable: AlertTunable, raw: unknown) => void;
+  /** Ferry tenants only: the currency label of the rule's routes
+   *  (formatAlert.routesCurrencyLabel — "NOK", or "DKK/NOK" when they mix),
+   *  null when unknown. Omitted for airline tenants. */
+  routeCurrency?: string | null;
 }
 
-export default function TunableField({ tunable: t, value, disabled, error, onChange }: Props) {
+export default function TunableField({
+  tunable: t, value, disabled, error, onChange, routeCurrency,
+}: Props) {
   if (t.type === 'bool') {
     return (
       <FormControlLabel
@@ -91,7 +118,7 @@ export default function TunableField({ tunable: t, value, disabled, error, onCha
       />
     );
   }
-  const adornment = unitAdornment(t.unit);
+  const adornment = moneyAdornment(t.unit, routeCurrency);
   return (
     <TextField
       size="small" type="number" label={t.label}
