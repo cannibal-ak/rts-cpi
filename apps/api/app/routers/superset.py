@@ -155,11 +155,33 @@ DASHBOARDS = {
     },
     "3": {
         "title": "Cruise/Ferry CPI Dashboard",
-        "superset_id": 2,                                          # Superset ID=2 (not 3!)
-        "uuid": "fed83fe0-2080-4c00-b568-dfe150e64cd9",
-        "embedded_uuid": "f22acf01-088c-4110-8be3-191bb4a44613",
+        # Fjord Line joined the WinAir family 2026-12-02 (docs/fjl-winair-spec.md):
+        # Superset dashboard 10, built by scripts/superset/fjl_dash10_provision.py
+        # in WinAir's layout (TABS-fjlTopNav, eight filter_select filters).
+        # These uuids are DEV values; prod mints its own and its deploy must
+        # carry prod's.
+        #
+        # ROLLBACK: dashboard 2 and its datasets/slices were never modified, so
+        # restoring these three values (and dropping hidden_filter_columns,
+        # whose columns dash 2's filters do not target) is a complete revert:
+        #   "superset_id": 2,
+        #   "uuid": "fed83fe0-2080-4c00-b568-dfe150e64cd9",
+        #   "embedded_uuid": "f22acf01-088c-4110-8be3-191bb4a44613",
+        "superset_id": 10,                                         # Superset ID=10
+        "uuid": "0b5df813-f73d-4bfc-89ff-a45945404615",
+        "embedded_uuid": "4d787cb0-f24d-4bdd-864f-0a85cb705de1",
         "domain": "cfl",
         "tenant": "FJL",
+        # WinAir's canonical suppressions minus the two velocity filters FJL
+        # does not have (D3), keeping Route (O&D), Days Left and Trip Type in
+        # the bar.
+        "hidden_filter_columns": {
+            "airline",              # Operator
+            "dtd_bucket",           # Days to Departure
+            "price_status",         # Price Position
+            "recommendation",       # Pricing Action
+            "lowest_competitor",    # Cheapest Competitor
+        },
     },
     "4": {
         "title": "Airline CPI ALT Dashboard",
@@ -312,24 +334,36 @@ TENANT_CAPDATE_ONLY_TABLES = {
         "FJL Pricing — Fare by Dep Date (Aggregated)",
         "FJL Pricing — Fare by Cap Date (Aggregated)",
         "FJL Pricing — Fare Monitor (Row-Level)",
+        # dashboard 10 (WinAir layout)
+        "fjl_all_operators_fares",
+        "fjl_pricing_recommendations",
     ],
 }
 
 # FJL currency scoping. FJL fares are stored as PER-CURRENCY rows (native
-# scraped values, never FX-converted), so syncing the app's currency selector
-# into Superset means ANDing a currency row-filter onto the cap_date RLS clause.
-# Unlike cap_date (uniform `cap_date` column everywhere), the currency column
-# name differs by dataset: the row-level views project `curr_code`, while the
-# aggregated virtual datasets project it as `currency`. Keyed by Superset
-# dataset id so the right column is used per dataset. Datasets absent from this
-# map (all JY/PW datasets, dataset 22 which has no currency column) get the
-# plain cap_date-only clause, unchanged.
+# scraped values, never FX-converted), so a chart may only ever aggregate ONE
+# currency. For the FJL tenant every currency-bearing dataset therefore ALWAYS
+# carries a currency row-filter -- the requested currency, else
+# FJL_DEFAULT_CURRENCY -- alone, or ANDed onto the cap_date clause when there
+# is one (see _fjl_rls_rules). Unlike cap_date (uniform `cap_date` column
+# everywhere), the currency column name differs by dataset: the row-level
+# views project `curr_code`, while the aggregated virtual datasets project it
+# as `currency`. Keyed by Superset dataset id so the right column is used per
+# dataset. Datasets absent from both maps (dataset 22, which has no currency
+# column) get the plain cap_date-only clause. Other tenants never get one.
 FJL_CURRENCY_COLUMN_BY_DATASET = {
     5: "curr_code", 16: "curr_code",
     19: "currency", 20: "currency", 21: "currency",
     23: "currency", 24: "currency",  # not on dashboard 2, harmless
 }
+# The same, keyed by NAME, for datasets provisioned per environment (their ids
+# differ between dev and prod). Resolved through the cached name->id map.
+FJL_CURRENCY_COLUMN_BY_DATASET_NAME = {
+    "fjl_all_operators_fares": "currency",
+    "fjl_pricing_recommendations": "currency",
+}
 ALLOWED_FJL_CURRENCIES = {"NOK", "EUR", "DKK"}
+FJL_DEFAULT_CURRENCY = "NOK"
 
 
 # ── Superset client ─────────────────────────────────────────
@@ -619,6 +653,50 @@ class SupersetClient:
 superset_client = SupersetClient()
 
 
+# ── FJL currency RLS ─────────────────────────────────────────
+
+async def _fjl_currency_columns() -> dict[int, str]:
+    """Dataset id -> currency column for the FJL tenant.
+
+    The id-keyed map plus the name-keyed one, resolved through the same cached
+    name->id listing the RLS groups use (one Superset listing per TTL, not one
+    per name). A name that does not exist in this Superset contributes nothing.
+    """
+    cols = dict(FJL_CURRENCY_COLUMN_BY_DATASET)
+    for name, column in FJL_CURRENCY_COLUMN_BY_DATASET_NAME.items():
+        for ds_id in await superset_client.resolve_dataset_ids([name]):
+            cols[ds_id] = column
+    return cols
+
+
+def _fjl_rls_rules(
+    dataset_ids: list[int],
+    cap_date_clause: Optional[str],
+    currency: str,
+    currency_cols: dict[int, str],
+) -> list[dict]:
+    """FJL's per-dataset rules: a currency clause ALWAYS, cap_date when given.
+
+    FJL fares are per-currency rows, so any chart over a currency-bearing
+    dataset without this clause would aggregate NOK, DKK and EUR together.
+    Clause text matches the pre-2026-12 shape exactly when both parts exist
+    (``cap_date = '…' AND curr_code = 'NOK'``). A dataset with neither a
+    cap_date clause nor a currency column gets no rule, as before.
+    """
+    # Interpolated into SQL by Superset - the caller validated it; re-check.
+    if currency not in ALLOWED_FJL_CURRENCIES:
+        raise ValueError(f"unvalidated currency {currency!r}")
+    rules: list[dict] = []
+    for ds_id in dataset_ids:
+        parts = [cap_date_clause] if cap_date_clause else []
+        column = currency_cols.get(ds_id)
+        if column:
+            parts.append(f"{column} = '{currency}'")
+        if parts:
+            rules.append({"dataset": ds_id, "clause": " AND ".join(parts)})
+    return rules
+
+
 # ── Endpoint ─────────────────────────────────────────────────
 
 @router.get("/guest-token")
@@ -637,9 +715,11 @@ async def fetch_guest_token(
     are server-side scoped to a single day (cap_date_eq) or a window
     (cap_date_from..cap_date_to). The React DateFilterToggle drives this.
 
-    Optional `currency` (FJL only: NOK | EUR | DKK) ANDs a per-dataset currency
-    row-filter onto the cap_date clause so the FJL app currency selector scopes
-    every chart to a single currency. The React Currency dropdown drives this.
+    `currency` (FJL only: NOK | EUR | DKK) scopes every FJL chart to a single
+    currency. FJL ALWAYS gets a per-dataset currency row-filter -- this value,
+    else NOK -- ANDed onto the cap_date clause, or on its own when no cap_date
+    was given. Other tenants' rules never carry one. The FJL currency chip
+    drives this.
     """
 
     # 1. Lookup dashboard config
@@ -673,11 +753,13 @@ async def fetch_guest_token(
     rls_rules: list[dict] = []
     tenant_tables = TENANT_TABLES.get(dash["tenant"], [])
     capdate_only_tables = TENANT_CAPDATE_ONLY_TABLES.get(dash["tenant"], [])
+    resolution_failed = False
     try:
         tenant_dataset_ids = await superset_client.resolve_dataset_ids(tenant_tables)
     except Exception as e:
         logger.error(f"Tenant dataset resolution failed: {e}")
         tenant_dataset_ids = []
+        resolution_failed = True
     try:
         capdate_only_dataset_ids = (
             await superset_client.resolve_dataset_ids(capdate_only_tables)
@@ -686,6 +768,7 @@ async def fetch_guest_token(
     except Exception as e:
         logger.error(f"Cap-date-only dataset resolution failed: {e}")
         capdate_only_dataset_ids = []
+        resolution_failed = True
 
     # tenant_code clause: only datasets that actually have a tenant_code column.
     for ds_id in tenant_dataset_ids:
@@ -718,11 +801,33 @@ async def fetch_guest_token(
 
     # cap_date clause: applies to BOTH the tenant view datasets and the
     # cap-date-only KPI virtual datasets. Both groups have a cap_date column.
-    # For FJL, AND a per-dataset currency row-filter onto the same rule when a
-    # currency was supplied (column name varies by dataset — see
-    # FJL_CURRENCY_COLUMN_BY_DATASET). Datasets not in that map keep the exact
-    # cap_date-only clause they had before.
-    if cap_date_clause:
+    #
+    # FJL: every currency-bearing dataset ALWAYS gets a currency row-filter
+    # (requested, else NOK), ANDed onto the cap_date clause or on its own --
+    # see _fjl_rls_rules. Before 2026-12 the currency clause only existed when
+    # a cap_date clause did, so "all dates" mixed NOK, DKK and EUR rows. If the
+    # datasets cannot be resolved FJL fails CLOSED: an unscoped token would
+    # mix currencies on every chart.
+    #
+    # Every other tenant takes the elif branch, which is the pre-2026-12 code
+    # unchanged, so their rules are byte-identical.
+    if dash["tenant"] == "FJL":
+        try:
+            if resolution_failed:
+                raise RuntimeError("tenant / cap-date dataset resolution failed")
+            currency_cols = await _fjl_currency_columns()
+        except Exception as e:
+            logger.error(f"FJL currency scoping unavailable: {e}")
+            raise HTTPException(502, detail={
+                "message": "Could not resolve the FJL datasets for currency scoping.",
+            })
+        rls_rules.extend(_fjl_rls_rules(
+            tenant_dataset_ids + capdate_only_dataset_ids,
+            cap_date_clause,
+            currency or FJL_DEFAULT_CURRENCY,
+            currency_cols,
+        ))
+    elif cap_date_clause:
         for ds_id in tenant_dataset_ids + capdate_only_dataset_ids:
             clause = cap_date_clause
             if currency and ds_id in FJL_CURRENCY_COLUMN_BY_DATASET:
