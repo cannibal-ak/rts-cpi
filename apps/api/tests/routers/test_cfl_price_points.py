@@ -445,6 +445,11 @@ def test_filters_scope_the_points(api, db_session, fjl_tenant_id):
     {"cap_date": "01-01-1999"},
     {"dep_from": "1999-13-01"},
     {"dep_to": "tomorrow"},
+    # Non-ASCII digits (Arabic-Indic): sanitize_date's \d and strptime both
+    # accept them, Postgres does not -- this was a 500.
+    {"cap_date": "\u0661\u0669\u0669\u0669-01-01"},
+    {"dep_from": "1999-01-1\u0662"},
+    {"dep_to": "\u0661\u0669\u0669\u0669-01-31"},
     {"airlines": "Color Line;DROP"},
 ])
 def test_bad_filter_values_are_400(api, db_session, fjl_tenant_id, params):
@@ -552,6 +557,7 @@ def test_history_trip_type_and_window(api, db_session, fjl_tenant_id):
     ({"dep_time": "24:00"}, 400),
     ({"trip_type": "MULTI"}, 400),
     ({"dep_date": "1999-02-30"}, 400),
+    ({"dep_date": "\u0661\u0669\u0669\u0669-01-11"}, 400),   # non-ASCII digits: was a 500
     ({"destination": "Atlantis"}, 400),
     ({"airline": "Color Line;DROP"}, 400),
     ({"airline": None}, 422),                 # required by the route signature

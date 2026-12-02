@@ -325,19 +325,22 @@ def _parse_trip_type(value: str | None) -> str | None:
 
 
 def _parse_date(value: str | None, field_name: str) -> str | None:
-    """sanitize_date plus a calendar check.
+    """sanitize_date plus a calendar check; returns the ASCII ISO date.
 
     The shape check alone lets 2026-02-30 through to Postgres, which then
-    fails the request with a 500 instead of a 400.
+    fails the request with a 500 instead of a 400. So do non-ASCII digits
+    (a year written in Arabic-Indic digits, say): sanitize_date's regex and
+    strptime both accept them, Postgres's date parser does not.
     """
     value = sanitize_date(value, field_name)
     if value is None:
         return None
     try:
-        datetime.strptime(value, "%Y-%m-%d")
+        if not value.isascii():
+            raise ValueError(value)
+        return datetime.strptime(value, "%Y-%m-%d").date().isoformat()
     except ValueError:
         raise HTTPException(status_code=400, detail=f"Filter '{field_name}' is not a valid date")
-    return value
 
 
 def _parse_days_left(value: str | None) -> list[int]:
