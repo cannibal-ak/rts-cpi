@@ -108,6 +108,12 @@ export const navigationItems: NavItem[] = [
     requiredRoles: ['TENANT_ADMIN', 'TENANT_USER'],
     category: 'Modules',
     hideForSuperAdmin: true,
+    // WinAir-family shape: the page's tab surfaced in the menu. FJL has no
+    // velocity data, so Pricing is the only child. The page has no ?tab=
+    // param either, so the child is the bare path.
+    children: [
+      { label: 'Pricing', path: '/cpi/cruise/fjl', icon: 'PriceChange' },
+    ],
   },
 
   // ── Analytics ─────────────────────────────
