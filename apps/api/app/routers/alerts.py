@@ -358,7 +358,8 @@ def _cfl_currency_unit(condition: dict, options: dict | None) -> str:
     return "/".join(known) if known else "route currency"
 
 
-def _cfl_price_line_currency(preset, condition: dict) -> dict:
+def _cfl_price_line_currency(preset, condition: dict,
+                             allowed: set[str] | None = None) -> dict:
     """A ferry price line's routes must share ONE currency, which is stored.
 
     The line is one number — "below 1,000" — and 1,000 NOK, 1,000 DKK and
@@ -368,6 +369,12 @@ def _cfl_price_line_currency(preset, condition: dict) -> dict:
     the evaluator then never compares the line with a fare in another one.
     Routes left empty keep the stored value; the rule cannot be switched on
     without routes anyway.
+
+    `allowed` is the set of currencies the tenant's fares are quoted in (the
+    options payload's `currencies`). A route-market label in any other currency
+    — "Kristiansand-Hirtshals (USD)" typed straight at the API — can match no
+    fare and would store, and then display, a currency this tenant never
+    sells in, so it is refused like any other label not from the list.
     """
     if preset is None or preset.rule_key != "comp_price_threshold":
         return condition
@@ -375,7 +382,8 @@ def _cfl_price_line_currency(preset, condition: dict) -> dict:
     if not routes:
         return condition
     currencies = {r: cfl_route_currency(r) for r in routes}
-    unknown = sorted(r for r, c in currencies.items() if c is None)
+    unknown = sorted(r for r, c in currencies.items()
+                     if c is None or (allowed and c not in allowed))
     if unknown:
         raise HTTPException(422, detail={
             "message": ("Routes must be picked from the list, e.g. "
@@ -394,6 +402,13 @@ def _cfl_price_line_currency(preset, condition: dict) -> dict:
                         "error": "routes mix currencies: " + ", ".join(distinct)}],
         })
     return {**condition, "currency": distinct[0]}
+
+
+def _cfl_currencies(db: Session, identity: str) -> set[str]:
+    """The currencies a ferry tenant's route-markets are quoted in — the same
+    cached options payload the pickers are filled from, so a price line can be
+    saved in exactly the currencies the settings screen offers."""
+    return set(_available_options(db, identity).get("currencies") or [])
 
 
 def _available_routes(db: Session, identity: str) -> list[str]:
@@ -671,7 +686,8 @@ def update_rule(
             ],
         })
     if kind == SOURCE_CFL:
-        condition = _cfl_price_line_currency(preset, condition)
+        condition = _cfl_price_line_currency(
+            preset, condition, _cfl_currencies(db, user_identity))
 
     is_active = row.is_active if body.is_active is None else body.is_active
     if is_active:
@@ -747,7 +763,8 @@ def preview_rule(
         # The DRAFT's routes decide the line's currency, exactly as a save
         # would — previewing with the stored one would compare a NOK line
         # against nothing and report "no matches".
-        condition = _cfl_price_line_currency(preset, condition)
+        condition = _cfl_price_line_currency(
+            preset, condition, _cfl_currencies(db, user_identity))
 
     evaluator.prepare_session(db)
     summary = evaluator.preview_rule(
@@ -868,7 +885,8 @@ def create_rule(
             ],
         })
     if kind == SOURCE_CFL:
-        condition = _cfl_price_line_currency(preset, condition)
+        condition = _cfl_price_line_currency(
+            preset, condition, _cfl_currencies(db, user_identity))
 
     if body.is_active:
         missing = missing_requirements(preset, condition)

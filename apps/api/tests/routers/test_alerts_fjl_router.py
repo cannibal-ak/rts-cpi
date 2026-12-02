@@ -146,6 +146,26 @@ def test_fjl_price_line_routes_must_share_a_currency(fjl):
     assert e.value.status_code == 422
 
 
+def test_fjl_price_line_refuses_a_currency_the_tenant_never_quotes(fjl):
+    # Well-formed label, but FJL's fares are NOK / DKK / EUR only: a USD line
+    # could match no fare and would put "USD" on the settings card.
+    usd = ["Kristiansand-Hirtshals (USD)"]
+    for call in (
+        lambda: update_rule("comp_price_threshold",
+                            AlertRuleUpdate(condition={"routes": usd, "value": 100}),
+                            current_user=fjl["user"], **_kw(fjl)),
+        lambda: preview_rule("comp_price_threshold",
+                             AlertRuleUpdate(condition={"routes": usd}), **_kw(fjl)),
+        lambda: create_rule(AlertRuleCreate(preset_key="comp_price_threshold",
+                                            name="usd", condition={"routes": usd}),
+                            current_user=fjl["user"], **_kw(fjl)),
+    ):
+        with pytest.raises(HTTPException) as e:
+            call()
+        assert e.value.status_code == 422
+        assert "Kristiansand-Hirtshals (USD)" in e.value.detail["message"]
+
+
 def test_fjl_price_line_stores_and_shows_its_currency(fjl):
     nok = ["Kristiansand-Hirtshals (NOK)", "Hirtshals-Kristiansand (NOK)"]
     out = update_rule("comp_price_threshold",
