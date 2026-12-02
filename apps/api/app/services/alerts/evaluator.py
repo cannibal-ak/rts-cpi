@@ -24,6 +24,16 @@ retroactively and `payload.evaluated_at` records when. The row therefore states
 both truths and neither is invented. What we never do is scatter triggered_at
 with jitter to look organic; that is where retroactive evaluation would stop
 being evaluation and start being fabrication.
+
+FERRY TENANTS (FJL, source kind 'cfl') run through exactly the same handlers.
+queries.py hands them aggregates keyed by route-market ("Kristiansand-Hirtshals
+(NOK)"), so every scope, dedupe key, rank and payload is single-currency
+without a change to the grain logic here. What differs is confined to: the
+nouns in the messages (sailings, not departures/flights — _words below), a
+payload marker the UI keys its wording on, stops_disadvantage never running,
+and the price line refusing a route-market whose currency is not the rule's.
+For every airline tenant each of those is a no-op and the strings are the ones
+this module always produced.
 """
 from __future__ import annotations
 
@@ -37,7 +47,10 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.services.alerts import queries as q
-from app.services.alerts.presets import PRESETS, PRESET_ORDER, get_preset
+from app.services.alerts.presets import (
+    PRESETS, PRESET_ORDER, get_preset, preset_supported,
+)
+from app.services.alerts.views import SOURCE_CFL, source_kind
 
 logger = logging.getLogger("uvicorn.error")
 
@@ -275,6 +288,45 @@ def choose_baseline(
 # Event construction
 # ─────────────────────────────────────────────────────────────
 
+@dataclass(frozen=True)
+class _Words:
+    """The nouns a message is built from, per source kind.
+
+    The airline entry holds the exact words these messages have always used,
+    so an airline message is character-for-character what it was;
+    tests/services/test_alert_messages_fjl.py pins those strings.
+    """
+    departures: str        # "... for departures 00-07 days out."
+    departure_days: str    # "... 3 of 8 departure days 00-07 days out ..."
+    all_unscheduled: str   # service_gap: every gap day had nothing of ours
+    all_no_fare: str       # service_gap: every gap day was ours, unpriced
+    mixed: str             # service_gap: both, .format(no_flight=, sold_out=)
+
+
+_AIRLINE_WORDS = _Words(
+    departures="departures",
+    departure_days="departure days",
+    all_unscheduled="all unscheduled",
+    all_no_fare="all scheduled with no fare",
+    mixed="{no_flight} unscheduled, {sold_out} with no fare",
+)
+
+# A ferry operator lists SAILINGS. "Unscheduled" becomes "no sailing of ours
+# listed": the ferry view has no blank-flight row, so a gap day of that kind is
+# a day only a competitor lists (see queries._load_service_capture_cfl).
+_CFL_WORDS = _Words(
+    departures="sailings",
+    departure_days="sailing days",
+    all_unscheduled="no sailing of ours listed",
+    all_no_fare="our sailings listed with no fare",
+    mixed="{no_flight} with no sailing of ours, {sold_out} with no fare",
+)
+
+
+def _words(tenant_code: str) -> _Words:
+    return _CFL_WORDS if source_kind(tenant_code) == SOURCE_CFL else _AIRLINE_WORDS
+
+
 def _money(value: float | None, currency: str | None) -> str:
     if value is None:
         return "n/a"
@@ -386,6 +438,10 @@ def _emit(
     edge detector loses its place. Read paths filter these out.
     """
     silent = delivery_status != "delivered"
+    if source_kind(summary.tenant_code) == SOURCE_CFL:
+        # The marker the alert feed keys its ferry wording on. Ferry payloads
+        # only — airline payloads keep exactly the keys they always had.
+        payload = {**payload, "source_kind": SOURCE_CFL}
     if dry_run:
         if not silent:
             summary.events_created += 1
@@ -415,6 +471,7 @@ def _eval_price_move(
     windows = set(cond["windows"])
     only_comps = set(cond["competitors"] or [])
     only_routes = set(cond["routes"] or [])
+    w = _words(summary.tenant_code)
 
     for key in cur.competitors.keys() & prev.competitors.keys():
         route, window, comp = key
@@ -453,7 +510,7 @@ def _eval_price_move(
         message = (
             f"{comp} {verb} its {route} fare {abs(delta_pct):.1f}% "
             f"({_money(p.fare, p.currency)} → {_money(c.fare, c.currency)}) "
-            f"for departures {window} days out."
+            f"for {w.departures} {window} days out."
         )
         payload = {
             "route": route, "origin": c.origin, "destination": c.destination,
@@ -506,6 +563,7 @@ def _eval_position(
     only_routes = set(cond["routes"] or [])
     max_rank = cond["max_rank"]
     min_gap = cond["min_gap_pct"]
+    w = _words(summary.tenant_code)
 
     for (route, window), own in cur.own.items():
         if window not in windows:
@@ -541,7 +599,7 @@ def _eval_position(
         if state == "undercut":
             severity = rule.severity
             message = (
-                f"We are no longer cheapest on {route} for departures "
+                f"We are no longer cheapest on {route} for {w.departures} "
                 f"{window} days out - rank {rank} of "
                 f"{own.competitor_count + 1}. "
                 f"{best_al} at {_money(best_fare, own.currency)} against our "
@@ -550,7 +608,7 @@ def _eval_position(
         else:
             severity = "info"
             message = (
-                f"We are cheapest again on {route} for departures "
+                f"We are cheapest again on {route} for {w.departures} "
                 f"{window} days out at "
                 f"{_money(own.fare, own.currency)}."
             )
@@ -598,6 +656,12 @@ def _eval_price_threshold(
     windows = set(cond["windows"])
     only_comps = set(cond["competitors"] or [])
     op = cond["operator"]
+    w = _words(summary.tenant_code)
+    # Ferry price lines are stored in ONE currency (the API refuses routes that
+    # mix them and records the one they share). Airline rules keep ignoring the
+    # field, exactly as before.
+    line_currency = (cond["currency"]
+                     if source_kind(summary.tenant_code) == SOURCE_CFL else None)
 
     def _state(fare: float) -> str:
         if op == "below":
@@ -613,6 +677,11 @@ def _eval_price_threshold(
         p = prev.competitors.get(key)
         if p is None or c.currency != p.currency:
             continue
+        if line_currency is not None and c.currency != line_currency:
+            # Belt and braces for a hand-edited row: a NOK line is never
+            # compared with a DKK fare.
+            summary.groups_skipped_currency += 1
+            continue
 
         summary.groups_evaluated += 1
         cur_state, prev_state = _state(c.fare), _state(p.fare)
@@ -623,7 +692,7 @@ def _eval_price_threshold(
         message = (
             f"{comp} moved {op} {_money(value, c.currency)} on {route} "
             f"({_money(p.fare, p.currency)} → {_money(c.fare, c.currency)}) "
-            f"for departures {window} days out."
+            f"for {w.departures} {window} days out."
         )
         payload = {
             "route": route, "origin": c.origin, "destination": c.destination,
@@ -803,6 +872,7 @@ def _eval_service_gap(
     min_gap_days = cond["min_gap_days"]
     min_comps = cond["min_competitors"]
     include_sold_out = cond["include_sold_out"]
+    w = _words(summary.tenant_code)
 
     for (route, window, trip), cell in sorted(cur.service.cells.items()):
         if window not in windows:
@@ -873,9 +943,9 @@ def _eval_service_gap(
         recovery_muted = (state == "covered" and not cond["notify_on_recovery"])
 
         trip_label = " (round trip)" if trip == "RT" else ""
-        kind = ("all unscheduled" if sold_out == 0 else
-                "all scheduled with no fare" if no_flight == 0 else
-                f"{no_flight} unscheduled, {sold_out} with no fare")
+        kind = (w.all_unscheduled if sold_out == 0 else
+                w.all_no_fare if no_flight == 0 else
+                w.mixed.format(no_flight=no_flight, sold_out=sold_out))
         tail = (f" {_sellers_phrase(sorted(sellers))} selling"
                 f"{' from ' + _money(best_fare, best_curr) if best_fare else ''}.")
 
@@ -884,20 +954,20 @@ def _eval_service_gap(
             if gap_days >= days_observed:
                 message = (
                     f"We have nothing on sale on {route}{trip_label} on any of "
-                    f"the {days_observed} departure days {window} days out "
+                    f"the {days_observed} {w.departure_days} {window} days out "
                     f"({kind})." + tail
                 )
             else:
                 message = (
                     f"We are not on sale on {route}{trip_label} on {gap_days} of "
-                    f"{days_observed} departure days {window} days out - "
+                    f"{days_observed} {w.departure_days} {window} days out - "
                     f"{_dates_phrase(gap_dates)} ({kind})." + tail
                 )
         else:
             severity = "info"
             message = (
                 f"We are back on sale on {route}{trip_label} on every one of the "
-                f"{days_observed} departure days {window} days out."
+                f"{days_observed} {w.departure_days} {window} days out."
             )
 
         payload = {
@@ -995,6 +1065,10 @@ def evaluate_pair(
                           prev_cap_date=prev_cap, mode=mode)
 
     rules = load_active_rules(db, tenant_id, rule_keys)
+    # A family this source cannot compute never runs, however its row is set.
+    # Identity for airline tenants, which support every family.
+    kind = source_kind(tenant_code)
+    rules = [r for r in rules if preset_supported(r.preset_key, kind)]
     summary.rules_evaluated = [r.rule_key for r in rules]
     if not rules:
         summary.note = "no active preset rules"
@@ -1037,6 +1111,9 @@ def preview_rule(
     """
     preset_key = preset_key or rule_key
     summary = EvalSummary(tenant_code=tenant_code, mode="preview")
+    if not preset_supported(preset_key, source_kind(tenant_code)):
+        summary.note = f"{preset_key} is not available for this tenant"
+        return summary
     cur_cap = q.latest_cap_date(db, tenant_code)
     if cur_cap is None:
         summary.note = "no captures for tenant"

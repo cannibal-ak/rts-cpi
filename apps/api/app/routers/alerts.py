@@ -23,6 +23,15 @@ the role dependency is what does that.
 
 This makes /alerts/rules the first tenant-admin-owned settings surface in the
 app — every existing /admin/* route is RTS platform admin only.
+
+FERRY TENANTS (FJL, source kind 'cfl'). Route options are ROUTE-MARKETS
+("Kristiansand-Hirtshals (NOK)") read from the ferry view; stops_disadvantage is
+not offered (hidden from lists, 404 on get / edit / preview / restore, refused
+on create); a price line's routes must share one currency, which is then
+stored on the rule; money fields are labelled in the route currency, never
+USD; descriptions and a few labels use ferry words. Every one of those
+branches is keyed on views.source_kind(identity), so the airline tenants run
+the code paths, SQL and responses they always did.
 """
 
 import json
@@ -48,10 +57,13 @@ from app.schemas.alerts import (
 from app.schemas.common import PageInfo, PaginatedResponse
 from app.services.alerts import evaluator, read_state, runner
 from app.services.alerts.presets import (
-    windows_for_horizon,
+    windows_for_horizon, preset_description, preset_supported,
     PRESETS, PRESET_ORDER, get_preset, missing_requirements, tunables_payload,
 )
-from app.services.alerts.views import is_alertable, resolve_view
+from app.services.alerts.queries import cfl_options, cfl_route_currency
+from app.services.alerts.views import (
+    SOURCE_AIRLINE, SOURCE_CFL, is_alertable, resolve_view, source_kind,
+)
 
 logger = logging.getLogger("uvicorn.error")
 
@@ -296,7 +308,92 @@ def _available_options(db: Session, identity: str) -> dict[str, list[str]]:
             "windows": windows_for_horizon(horizon),
         }
 
+    if source_kind(identity) == SOURCE_CFL:
+        return cached(("alert_options", identity), _ROUTES_TTL,
+                      lambda: _cfl_options_payload(db, identity))
     return cached(("alert_options", identity), _ROUTES_TTL, _produce)
+
+
+def _cfl_options_payload(db: Session, identity: str) -> dict[str, list[str]]:
+    """_available_options for a ferry tenant: route-markets in place of routes.
+
+    The ferry view has no ref_org / comp_al columns — it is flat, one row per
+    operator per sailing per point of sale — so the latest-capture half comes
+    from queries.cfl_options, which reads it with the evaluator's own scope and
+    labels. The rest is the airline rule verbatim: union in whatever events
+    have already fired for, sort, and size the window picker from the quote
+    horizon. `currencies` is not a picker; it feeds the money-field unit
+    (_cfl_currency_unit) so a ferry tenant is never shown "USD".
+    """
+    latest_routes, latest_comps, horizon = cfl_options(db, identity)
+    routes: set[str] = set(latest_routes)
+    comps: set[str] = set(latest_comps)
+    rows = db.execute(text(
+        "SELECT DISTINCT payload->>'route' AS route,"
+        "       payload->>'competitor' AS competitor"
+        "  FROM alert_event")).all()
+    routes.update(r.route for r in rows if r.route)
+    comps.update(r.competitor for r in rows if r.competitor)
+    return {
+        "routes": sorted(routes),
+        "competitors": sorted(comps),
+        "windows": windows_for_horizon(horizon),
+        "currencies": sorted({c for c in map(cfl_route_currency, routes) if c}),
+    }
+
+
+def _cfl_currency_unit(condition: dict, options: dict | None) -> str:
+    """The unit a ferry rule's money fields are in — never "USD".
+
+    A rule scoped to routes that share one currency is in that currency. An
+    unscoped one judges every route-market in that market's own currency (a
+    50 NOK floor on NOK fares, 50 EUR on EUR fares — nothing is converted), so
+    the label names the currencies it spans.
+    """
+    curs = {cfl_route_currency(r) for r in (condition.get("routes") or [])}
+    curs.discard(None)
+    if len(curs) == 1:
+        return curs.pop()
+    known = (options or {}).get("currencies") or []
+    return "/".join(known) if known else "route currency"
+
+
+def _cfl_price_line_currency(preset, condition: dict) -> dict:
+    """A ferry price line's routes must share ONE currency, which is stored.
+
+    The line is one number — "below 1,000" — and 1,000 NOK, 1,000 DKK and
+    1,000 EUR are three different prices, so a line over mixed route-markets
+    would be wrong on at least two of them. Refuse it (422 naming the
+    currencies) and, when the routes agree, record their currency on the rule:
+    the evaluator then never compares the line with a fare in another one.
+    Routes left empty keep the stored value; the rule cannot be switched on
+    without routes anyway.
+    """
+    if preset is None or preset.rule_key != "comp_price_threshold":
+        return condition
+    routes = condition.get("routes") or []
+    if not routes:
+        return condition
+    currencies = {r: cfl_route_currency(r) for r in routes}
+    unknown = sorted(r for r, c in currencies.items() if c is None)
+    if unknown:
+        raise HTTPException(422, detail={
+            "message": ("Routes must be picked from the list, e.g. "
+                        "'Kristiansand-Hirtshals (NOK)'; not recognised: "
+                        + ", ".join(unknown)),
+            "errors": [{"field": "routes",
+                        "error": "not a route of this tenant: " + ", ".join(unknown)}],
+        })
+    distinct = sorted(set(currencies.values()))
+    if len(distinct) > 1:
+        raise HTTPException(422, detail={
+            "message": (f"A price line is one amount in one currency, but these "
+                        f"routes mix {', '.join(distinct)}. Pick routes in a "
+                        f"single currency, or add a rule per currency."),
+            "errors": [{"field": "routes",
+                        "error": "routes mix currencies: " + ", ".join(distinct)}],
+        })
+    return {**condition, "currency": distinct[0]}
 
 
 def _available_routes(db: Session, identity: str) -> list[str]:
@@ -384,9 +481,10 @@ def mark_all_read(
 # Rules
 # ─────────────────────────────────────────────────────────────
 
-def _rule_out(row, preset, options: dict[str, list[str]] | None = None) -> AlertRuleOut:
+def _rule_out(row, preset, options: dict[str, list[str]] | None = None,
+              kind: str = SOURCE_AIRLINE) -> AlertRuleOut:
     condition = row.condition_json if isinstance(row.condition_json, dict) else {}
-    tunables = tunables_payload(preset) if preset else []
+    tunables = tunables_payload(preset, kind) if preset else []
     if options is not None and preset is not None:
         # A tenant-data multiselect ships with options=None in the preset —
         # which routes and carriers exist is DATA, not preset shape — and is
@@ -402,10 +500,21 @@ def _rule_out(row, preset, options: dict[str, list[str]] | None = None) -> Alert
             src = source.get(t["key"])
             if src and t["options"] is None:
                 t["options"] = options.get(src, [])
+    description = row.description
+    if kind == SOURCE_CFL and preset is not None:
+        # Money fields in the route currency, never the catalogue's "currency"
+        # (which the settings screen renders as USD) — and the family's ferry
+        # wording. Catalogue descriptions are never user-edited, so presenting
+        # the ferry text in place of the stored airline text loses nothing.
+        unit = _cfl_currency_unit(condition, options)
+        for t in tunables:
+            if t["unit"] == "currency":
+                t["unit"] = unit
+        description = preset_description(preset, kind)
     return AlertRuleOut(
         id=row.id, rule_key=row.rule_key, preset_key=row.preset_key,
         name=row.name,
-        description=row.description, domain=row.domain, rule_type=row.rule_type,
+        description=description, domain=row.domain, rule_type=row.rule_type,
         is_active=row.is_active, is_preset=row.is_preset,
         severity_default=row.severity_default, condition=condition,
         tunables=[TunableFieldOut(**t) for t in tunables],
@@ -426,12 +535,14 @@ _RULE_SELECT = """
 """
 
 
-def _ensure_presets(db: Session, tenant_id: str) -> None:
+def _ensure_presets(db: Session, tenant_id: str, kind: str = SOURCE_AIRLINE) -> None:
     """Insert any preset row this tenant is missing.
 
     Self-healing rather than 404, so a tenant onboarded after migration 040 gets
     the catalogue the first time anyone opens the settings screen instead of
-    needing a backfill migration of its own.
+    needing a backfill migration of its own. A family the tenant's source
+    cannot compute (stops for a ferry feed) is not seeded; a row that already
+    exists is left alone and simply hidden.
     """
     existing = set(db.execute(
         text("SELECT rule_key FROM alert_rule WHERE tenant_id = CAST(:t AS uuid)"),
@@ -440,6 +551,8 @@ def _ensure_presets(db: Session, tenant_id: str) -> None:
     import json
     for key in PRESET_ORDER:
         if key in existing:
+            continue
+        if not preset_supported(key, kind):
             continue
         p = PRESETS[key]
         db.execute(
@@ -455,7 +568,7 @@ def _ensure_presets(db: Session, tenant_id: str) -> None:
                 )
                 ON CONFLICT (tenant_id, rule_key) DO NOTHING
             """),
-            {"t": tenant_id, "name": p.name, "desc": p.description,
+            {"t": tenant_id, "name": p.name, "desc": preset_description(p, kind),
              "domain": p.domain, "rtype": p.rule_type,
              "cond": json.dumps(p.defaults()), "active": p.default_active,
              "key": p.rule_key, "sev": p.severity_default},
@@ -469,7 +582,8 @@ def list_rules(
     tenant_id: str = Depends(get_tenant_id),
     user_identity: str = Depends(get_user_identity),
 ):
-    _ensure_presets(db, tenant_id)
+    kind = source_kind(user_identity)
+    _ensure_presets(db, tenant_id, kind)
     rows = db.execute(text(f"{_RULE_SELECT} ORDER BY r.is_preset DESC, r.name")).all()
     # Presets first in catalogue order — the shape existing tenants already
     # see — then user instances grouped under the same family order, oldest
@@ -480,8 +594,11 @@ def list_rules(
         order.get(r.preset_key or r.rule_key, 99),
         r.created_at.timestamp() if r.created_at else 0.0,
     ))
+    # A family the source cannot compute is not offered at all. Keeps every
+    # row for airline tenants, which support every family.
+    rows = [r for r in rows if preset_supported(r.preset_key, kind)]
     options = _available_options(db, user_identity) if is_alertable(user_identity) else None
-    return [_rule_out(r, get_preset(r.preset_key), options) for r in rows]
+    return [_rule_out(r, get_preset(r.preset_key), options, kind) for r in rows]
 
 
 @router.get("/rules/{rule_key}", response_model=AlertRuleOut)
@@ -491,13 +608,14 @@ def get_rule(
     tenant_id: str = Depends(get_tenant_id),
     user_identity: str = Depends(get_user_identity),
 ):
-    _ensure_presets(db, tenant_id)
+    kind = source_kind(user_identity)
+    _ensure_presets(db, tenant_id, kind)
     row = db.execute(text(f"{_RULE_SELECT} WHERE r.rule_key = :k"),
                      {"k": rule_key}).first()
-    if row is None:
+    if row is None or not preset_supported(row.preset_key, kind):
         raise HTTPException(404, f"no rule {rule_key}")
     options = _available_options(db, user_identity) if is_alertable(user_identity) else None
-    return _rule_out(row, get_preset(row.preset_key), options)
+    return _rule_out(row, get_preset(row.preset_key), options, kind)
 
 
 @router.patch("/rules/{rule_key}", response_model=AlertRuleOut,
@@ -512,10 +630,13 @@ def update_rule(
 ):
     import json
 
-    _ensure_presets(db, tenant_id)
+    kind = source_kind(user_identity)
+    _ensure_presets(db, tenant_id, kind)
     row = db.execute(text(f"{_RULE_SELECT} WHERE r.rule_key = :k"),
                      {"k": rule_key}).first()
-    if row is None:
+    if row is None or not preset_supported(row.preset_key, kind):
+        # Never activatable: for a ferry tenant the stops row may exist (the
+        # catalogue seeded every family) but is not a rule it can run.
         raise HTTPException(404, f"no rule {rule_key}")
     if row.deleted_at is not None:
         raise HTTPException(400, f"{rule_key} is deleted; restore it before editing")
@@ -549,6 +670,8 @@ def update_rule(
                 for e in exc.errors()
             ],
         })
+    if kind == SOURCE_CFL:
+        condition = _cfl_price_line_currency(preset, condition)
 
     is_active = row.is_active if body.is_active is None else body.is_active
     if is_active:
@@ -587,7 +710,7 @@ def update_rule(
     # its card state with THIS response, so serving options=None here would
     # blank the routes picker after every save.
     options = _available_options(db, user_identity) if is_alertable(user_identity) else None
-    return _rule_out(row, preset, options)
+    return _rule_out(row, preset, options, kind)
 
 
 @router.post("/rules/{rule_key}/preview", response_model=AlertPreviewOut,
@@ -609,7 +732,8 @@ def preview_rule(
     row = db.execute(text(f"{_RULE_SELECT} WHERE r.rule_key = :k"),
                      {"k": rule_key}).first()
     preset = get_preset(row.preset_key) if row is not None else get_preset(rule_key)
-    if preset is None:
+    kind = source_kind(user_identity)
+    if preset is None or not preset_supported(preset.rule_key, kind):
         raise HTTPException(404, f"no preset {rule_key}")
 
     stored = (row.condition_json if row is not None
@@ -619,6 +743,11 @@ def preview_rule(
     except ValidationError as exc:
         raise HTTPException(422, detail={"message": "invalid condition",
                                          "errors": exc.errors()})
+    if kind == SOURCE_CFL:
+        # The DRAFT's routes decide the line's currency, exactly as a save
+        # would — previewing with the stored one would compare a NOK line
+        # against nothing and report "no matches".
+        condition = _cfl_price_line_currency(preset, condition)
 
     evaluator.prepare_session(db)
     summary = evaluator.preview_rule(
@@ -703,6 +832,13 @@ def create_rule(
             "message": f"unknown rule type {body.preset_key}",
             "errors": [{"field": "preset_key", "error": "unknown rule type"}],
         })
+    kind = source_kind(user_identity)
+    if not preset_supported(preset.rule_key, kind):
+        raise HTTPException(422, detail={
+            "message": f"{preset.name} is not available for this tenant",
+            "errors": [{"field": "preset_key",
+                        "error": "rule type not available for this tenant"}],
+        })
 
     count = db.execute(text(
         "SELECT count(*) FROM alert_rule WHERE is_preset = false AND preset_key IS NOT NULL"
@@ -731,6 +867,8 @@ def create_rule(
                 for e in exc.errors()
             ],
         })
+    if kind == SOURCE_CFL:
+        condition = _cfl_price_line_currency(preset, condition)
 
     if body.is_active:
         missing = missing_requirements(preset, condition)
@@ -759,7 +897,7 @@ def create_rule(
                 ON CONFLICT (tenant_id, rule_key) DO NOTHING
                 RETURNING id
             """),
-            {"t": tenant_id, "name": name, "desc": preset.description,
+            {"t": tenant_id, "name": name, "desc": preset_description(preset, kind),
              "domain": preset.domain, "rtype": preset.rule_type,
              "cond": json.dumps(condition), "active": body.is_active,
              "owner": current_user.get("email") or "user",
@@ -779,7 +917,7 @@ def create_rule(
     row = db.execute(text(f"{_RULE_SELECT} WHERE r.rule_key = :k"),
                      {"k": rule_key}).first()
     options = _available_options(db, user_identity) if is_alertable(user_identity) else None
-    return _rule_out(row, preset, options)
+    return _rule_out(row, preset, options, kind)
 
 
 @router.delete("/rules/{rule_key}", status_code=204, dependencies=[_ADMIN])
@@ -865,11 +1003,14 @@ def restore_rule(
     an edge-triggered family will re-announce currently-bad states on its
     first evaluation after re-activation.
     """
+    kind = source_kind(user_identity)
     row = db.execute(
         text("SELECT id, is_preset, deleted_at FROM alert_rule WHERE rule_key = :k"),
         {"k": rule_key},
     ).first()
-    if row is None:
+    # Built-in rows carry their family as their rule_key, so this is the same
+    # "not offered" test the other handlers make on preset_key.
+    if row is None or not preset_supported(rule_key, kind):
         raise HTTPException(404, f"no rule {rule_key}")
     if not row.is_preset:
         raise HTTPException(400, "only built-in rules can be restored")
@@ -891,4 +1032,4 @@ def restore_rule(
     row = db.execute(text(f"{_RULE_SELECT} WHERE r.rule_key = :k"),
                      {"k": rule_key}).first()
     options = _available_options(db, user_identity) if is_alertable(user_identity) else None
-    return _rule_out(row, get_preset(row.preset_key), options)
+    return _rule_out(row, get_preset(row.preset_key), options, kind)
