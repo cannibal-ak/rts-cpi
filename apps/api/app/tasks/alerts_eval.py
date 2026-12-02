@@ -48,7 +48,7 @@ def evaluate_tenant_task(self, tenant_id: str, tenant_code: str,
     """Evaluate one tenant. Dispatched by the beat sweep and by ingestion.
 
     The ingestion hook fires for every committed AIRLINE job regardless of
-    tenant, so most dispatches for a tenant that has not switched alerting on
+    tenant, and for FJL's committed ferry (CFL) jobs, so most dispatches for a tenant that has not switched alerting on
     are expected and are NOT errors. They are returned as a skip rather than
     raised, so they do not enter the retry path or fill the log with tracebacks.
     """
