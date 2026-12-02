@@ -367,7 +367,7 @@ superset_id 2 / uuid `fed83fe0-2080-4c00-b568-dfe150e64cd9` / embedded
 `f22acf01-088c-4110-8be3-191bb4a44613`, drop its `hidden_filter_columns`.
 Dash 10 can stay (unused) or be removed with `--revert`.
 
-**Prod checklist (NOT done — separate owner approval):** prod Superset uuids
+**Prod checklist (DONE 2026-12-03 — see §11 for the record):** prod Superset uuids
 differ, so `DASHBOARDS["3"]` must carry prod's values; the id-keyed
 `FJL_CURRENCY_COLUMN_BY_DATASET` (5/16/19/20/21) holds dev ids — confirm the
 same datasets on prod or the currency RLS silently skips them; the provisioning
@@ -387,3 +387,99 @@ car + 1 passenger fare is typically ~14 % (NOK/DKK) / ~29 % (EUR) below Color
 Line's — a true reading, not a bug; one feed row (Fjord Line Hirtshals →
 Kristiansand 2026-07-26 09:45, NOK 210 / DKK 171 with no vehicle part) shows
 as a dip on the Avg_Fare line.
+
+## 11. PROD record (2026-12-03)
+
+**Live on prod 2026-12-03 01:27 IST (2026-12-02 19:57 UTC)**, owner-approved.
+Prod branch `deploy/fjl-winair-20261202` @ 2b60152 (pushed to GitHub; parent
+cc6f42c = the previous prod branch), three commits on prod's own lineage:
+
+- 38dcbd5: the FJL payload (c75bf7a..927aa17, 48 files) as ONE three-way
+  cherry-pick. The only textual conflict was the loader header in
+  `infra/superset_config.py` (prod side kept; prod already inlines both gifs).
+  Every prod-only file is byte-identical to cc6f42c: PWA set, Chart-View
+  overlay, CORS, `%d-%m-%Y` parser, prod registry uuids,
+  docker-compose.prod.yml, superset-patches, nginx.
+- 8d85d5c: docs only (the prod alert-enablement steps under §10).
+- 2b60152: prod values. `DASHBOARDS["3"]` → Superset **9** / uuid
+  `1936e14d-166e-44c5-9667-53c70dc4d6af` / embedded
+  `968d7a85-1ebb-4bb8-9910-ae31878c9faa`; `_CPI_CRUISE_DASHBOARD_IDS = {2, 9}`;
+  the guest-token tests follow the registry value (64/64 pass).
+
+Rehearsed in a scratch clone with two independent reviews (prod preservation,
+FJL completeness) over 2 rounds, both "ship": tsc 13 baseline, prod web
+Docker build OK, per-test results identical to the dev tip.
+
+Steps, in order:
+1. DB, pre-swap and additive: `vw_cfl_fjl_fares` + GRANT, then
+   `ix_cfl_snap_fjl_history` built CONCURRENTLY (5.2 s; `ix_cfl_snap_fjl_grid`
+   already existed with the identical definition). View and index md5 = dev.
+2. Superset: `fjl_dash10_provision.py --backup / --apply / --verify` →
+   dashboard **9** (prod's next free id), datasets 59/60 and slices 153-167
+   (the same ids as dev), 8 filters; dev↔prod fingerprints identical. Backups:
+   `/opt/cpi/superset_db_backups/fjl_dash9_pre_apply/` (pre-apply, 00:04 and
+   00:05 IST) and `/opt/cpi/superset_db_backups/fjl_dash9_pre_restart/`
+   (`superset.db.bak.20261203T012844_IST.pre_restart_fjl`).
+3. Bundle → `git fetch` → plain `git checkout deploy/fjl-winair-20261202`.
+   Prod's uncommitted 94-line `nginx/conf.prod/nginx.conf` edit was kept
+   (never reset/stash/checkout -f in /opt/cpi).
+4. Rollback tags: `cpi-api:rollback-fjl-20261203` (26212c8b) and
+   `cpi-web:rollback-fjl-20261203` (d6642fcc). The old worker/beat image
+   (cf30fa59, built from c35380f) was untagged and not inspectable, so
+   worker/beat roll back to the api rollback tag (no worker code changed
+   between c35380f and cc6f42c).
+5. api = overlay build (`FROM cpi-api:rollback-fjl-20261203` + `COPY . .`) →
+   9a10b257, pip freeze identical. Preflight via compose run: heads 050,
+   current 049, pip check clean, new `/cfl/price-points` routes present, both
+   form-data-key routes kept. web = `compose build web` → 5164374d
+   (index-B6HCzxFC.js, 1,517,025 bytes; sw.js, manifest and icons present).
+6. `.env.prod`: `CPI_ALERTS_TENANT_CODES` += FJL. Backup in
+   `/opt/cpi/_backups/fjl_winair_golive_20261203T000948_IST/`, with the FJL
+   tenant_feature and alert_rule rows and per-tenant event counts.
+7. `alembic upgrade head` via compose run, pre-swap (049 → 050 in 2 s), then
+   `up -d --no-deps api web worker beat` (15 s). api, worker and beat now run
+   one image id, and all three see FJL in the alert list.
+8. `docker restart cpi-superset-1` (listening again after 21 s). The live
+   config shows `{2, 9}`; the dash 9 embed serves the ship, dash 2 the ship,
+   and WM (dash 6) the airplane.
+9. Alerts: the 4 presets were set through the API as FJL (the same values as
+   dev, above), THEN the flag was switched on. Backfill 60 → 58 pairs
+   (2026-10-04 … 12-02; 2 partial captures skipped by the per-feed guard): 28
+   events, all marked read. 16 undercut events fell on 10-23/11-07 and 12
+   price moves on 10-23, the simulation's busiest captures; service gaps
+   cluster in June, so none fell in this window. The latest-pair dry run
+   created 0 events. Airline event counts are unchanged (5L 216, ALT 16,
+   DA 39, JY 513, PW 380, WM 874), and the 20:03 UTC beat sweep created 0.
+
+Verified: an API snapshot of 7 tenants × 7 registry keys × 5 endpoints,
+before and after, changed only on FJL|3 (tabs, filter-config, charts and
+guest-token); the access grid is unchanged. As FJL:
+- dash 9 with 5 tabs; filters Route 15 / Days Left 450 / Trip Type 3; 15 charts;
+- 330 dates (2026-01-01 … 12-02);
+- currency RLS on ds 5/16/19/20/21/59/60 (NOK default, DKK honoured, USD 400);
+- price-points: 2,058 NOK points on 12-02 (Fjord Line 1,171 / Color Line 887), plus history;
+- 12 alert route-markets.
+
+Superset `--check-charts` with a real FJL guest token: 15/15 charts return
+data, each in exactly one currency (NOK).
+
+Visible change for prod FJL users: FJL no longer has the Chart-view toggle (and
+its prod-only date overlay), the same as WinAir; KPI tiles are hidden; the date
+chip and the NOK/DKK/EUR chip replace the old date/currency row.
+
+**Prod rollback, smallest first:**
+1. Alerts off: set FJL `tenant_feature.alerts` = false. Optionally also drop
+   FJL from `.env.prod` and recreate worker and beat.
+2. FJL back on dash 2: restore 2b60152's registry hunk to superset_id 2 /
+   `fed83fe0-2080-4c00-b568-dfe150e64cd9` /
+   `f22acf01-088c-4110-8be3-191bb4a44613` (these are prod's dash 2 uuids too),
+   then rebuild the api with the overlay recipe.
+3. Full code rollback:
+   - With the CURRENT image, run `alembic stamp 049` via compose run.
+   - `docker tag cpi-api:rollback-fjl-20261203 cpi-api:latest`, and the same for web.
+   - Plain `git checkout deploy/user-delete-history-20261022`.
+   - Restore `.env.prod` from the backup.
+   - `up -d --no-deps api web worker beat`, then `docker restart cpi-superset-1`.
+   The view, indexes and dash 9 are additive and can stay, or be removed with
+   `DROP INDEX CONCURRENTLY ix_cfl_snap_fjl_history; DROP VIEW vw_cfl_fjl_fares;`
+   and `fjl_dash10_provision.py --revert`.
