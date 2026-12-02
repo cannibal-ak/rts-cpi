@@ -310,3 +310,80 @@ the visual check after enrolling MFA.
 - Editing remote files: copy to a local scratch mirror (`scp docker-host:…`),
   edit, `scp` back, then `ssh docker-host "cd ~/CPI-fjl-<x> && git diff"`.
   Commit on YOUR branch with named paths only (`git add <paths>`; never `-A`).
+
+## 10. Integration record (dev, 2026-12-02)
+
+**Live on dev.** `feat/fjl-winair` (4 area merges + 3 small follow-ups) was
+fast-forwarded into the live dev branch `feat/alert-rule-manager-dev`
+(c75bf7a → c85054a, 28 commits). Merged tree = the trial tree that passed the
+full API suite (348 passed / the 14 baseline failures) and tsc (13 baseline).
+
+- Migration 050 stamped (`alembic upgrade head`; view + indexes were already
+  applied by hand, both indexes valid).
+- `api`, `worker`, `beat` recreated with `docker compose up -d --no-deps` (the
+  only env difference was `CPI_ALERTS_TENANT_CODES`, now incl. FJL; images and
+  pip freeze unchanged).
+- Superset **restarted** for the ship loader (`_CPI_CRUISE_DASHBOARD_IDS =
+  {2, 10}`). GOTCHA: git replaces `infra/superset_config.py` with a new inode
+  and the single-file bind mount keeps the OLD file, so a gunicorn HUP reload
+  is not enough — the container must restart. Verified: dash 10 embed serves
+  the ship (sha 76445ab3b60f), dash 2 unchanged.
+- Superset dev objects: dashboard 10 (uuid `0b5df813-f73d-4bfc-89ff-a45945404615`,
+  embedded `4d787cb0-f24d-4bdd-864f-0a85cb705de1`), datasets 59/60, slices
+  153-167. Backups: `/app/superset_home/fjl_dash10_backups/`, and in
+  `~/CPI/dashboard_meta_backups/`: `superset_pre_fjl_dash10_20261202T194527_IST.db`,
+  `superset_pre_fjl_restart_20261202T214309_IST.db`. Exact undo:
+  `scripts/superset/fjl_dash10_provision.py --revert`.
+- Alerts: FJL `tenant_feature.alerts` = true. Presets (set through the real
+  API as FJL; 4 active, stops hidden):
+  - undercut_position: rank 1, ignore gaps < 2 %, windows 00-07/08-14/15-30/31-45
+  - service_gap: 3 days off sale, ≥ 4 observed, ≥ 1 operator, window 00-07
+  - comp_price_move: ≥ 15 % and ≥ 10 (route currency), both ways, 00-07/08-14/15-30
+  - comp_price_threshold: below **NOK 1,100** on Kristiansand↔Hirtshals (NOK),
+    00-07 (Color Line's NOK floor has held at 1,110 for months — a quiet
+    sentinel; never fired in history)
+- Backfill: 51 pairs, 48 events (32 price moves, 12 service gaps, 4 undercuts),
+  9 partial captures skipped by the per-feed guard; events older than the
+  newest 5 pairs marked read → 0 unread (the newest 5 pairs raised nothing).
+  Live `evaluate FJL` (05-22 vs 05-21): 0. Airline `evaluate` right after the
+  deploy: 0 created for WM, DA, 5L, JY, PW, ALT (no re-fire).
+- Row backups before writes: `~/CPI/db_backups/fjl_winair_golive_20261202T213553_IST/`
+  (FJL tenant_feature + alert_rule rows, per-tenant event counts).
+- Verified live as FJL (TestClient): /tabs (dash 10, nav true, 5 labels),
+  /filter-config (Route 15 / Days Left 364 / Trip Type 3), /filter-params
+  (hidden Operator dropped), /permalink (foreign tab 400), /available-dates
+  (62, newest 2026-05-22), guest-token RLS (currency on ds 5/16/19/20/21/59/60,
+  NOK default, ANDed with cap_date; USD 400), /cfl/price-points (1,997 NOK
+  points on KRS↔HIR, single currency), history, alerts summary/routes/events.
+  Visual check: local preview of the integrated web tree against the live API
+  (read-only relay) and the real dash 10 — every tab, currency chip, sailing
+  card, alerts feed/settings and the Pricing table render.
+
+**Rollback (dev), smallest first:** (1) alerts off: FJL `tenant_feature.alerts`
+= false. (2) UI: remove `fjl` from `CHROME_BY_TENANT` (tenantChrome.ts); put
+'FJL' back in `KPI_ROW_TENANTS` and '3' out of `NO_CHART_VIEW_DASHBOARDS`
+(DashboardViewerPage.tsx). (3) Superset: `DASHBOARDS["3"]` back to
+superset_id 2 / uuid `fed83fe0-2080-4c00-b568-dfe150e64cd9` / embedded
+`f22acf01-088c-4110-8be3-191bb4a44613`, drop its `hidden_filter_columns`.
+Dash 10 can stay (unused) or be removed with `--revert`.
+
+**Prod checklist (NOT done — separate owner approval):** prod Superset uuids
+differ, so `DASHBOARDS["3"]` must carry prod's values; the id-keyed
+`FJL_CURRENCY_COLUMN_BY_DATASET` (5/16/19/20/21) holds dev ids — confirm the
+same datasets on prod or the currency RLS silently skips them; the provisioning
+script's preflight checks dash 6's exact dev CSS/layout and aborts on drift;
+050 builds its indexes CONCURRENTLY (run pre-swap via `compose run`, as 049);
+every prod compose command needs `--env-file .env.prod` and `--no-deps`;
+`.env.prod` `CPI_ALERTS_TENANT_CODES` += FJL; restart Superset after the
+config lands (bind-mount inode gotcha above); web = image rebuild.
+
+**Open follow-ups:** the airline fare-history sparkline (WM/DA/5L/JY/PW) never
+loads — one-line fix in PriceDetailCard.tsx, needs owner approval because it
+changes airline behaviour; sidebar selected-row contrast with Fjord Line red is
+4.47:1 (shared sidebarSubItem.ts); Route (O&D) lists all 15 routes though 11
+appear only in Monday captures (not date-scoped, same as WinAir); 'Consider
+Increase' dominates Pricing Recommendations because Fjord Line's cheapest
+car + 1 passenger fare is typically ~14 % (NOK/DKK) / ~29 % (EUR) below Color
+Line's — a true reading, not a bug; one feed row (Fjord Line Hirtshals →
+Kristiansand 2026-07-26 09:45, NOK 210 / DKK 171 with no vehicle part) shows
+as a dip on the Avg_Fare line.

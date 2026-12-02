@@ -100,3 +100,5 @@ never re-keyed literals scattered per file.
 Slice 43 and dataset 13 (title/SQL frozen on dev; the one approved exception:
 prod ds13 was synced to dev's COALESCE SQL per Gate 1 D4d). Dashboards 2 (FJL),
 5 (SKY), 8 (5L) are never modified by parity work.
+FJL joined the WinAir family on 2026-12-02 through a NEW dashboard 10 (registry
+"3"); dashboard 2 stays untouched as its rollback — see docs/fjl-winair-spec.md §10.
