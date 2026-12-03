@@ -324,6 +324,16 @@ def _parse_trip_type(value: str | None) -> str | None:
     return trip
 
 
+def _parse_trip_types(value: str | None) -> list[str]:
+    """CSV of OW / RT / CRUISE, each as _parse_trip_type; blank means unscoped."""
+    trips: list[str] = []
+    for part in (value or "").split(","):
+        trip = _parse_trip_type(part)
+        if trip and trip not in trips:
+            trips.append(trip)
+    return trips
+
+
 def _parse_date(value: str | None, field_name: str) -> str | None:
     """sanitize_date plus a calendar check; returns the ASCII ISO date.
 
@@ -527,12 +537,22 @@ def list_cfl_price_points(
         DEFAULT_FJL_CURRENCY, description="Point-of-sale currency: NOK (default), DKK or EUR."
     ),
     cap_date: str | None = Query(None, description="Capture date; defaults to the newest."),
+    cap_date_from: str | None = Query(
+        None,
+        description=(
+            "Window start (inclusive), with cap_date_to and no cap_date: the capture "
+            "plotted is the newest one inside the window that has fares for this query."
+        ),
+    ),
+    cap_date_to: str | None = Query(None, description="Window end (inclusive); see cap_date_from."),
     airlines: str | None = Query(
         None, description="Comma-separated operator names, e.g. Fjord Line,Color Line."
     ),
     dep_from: str | None = Query(None),
     dep_to: str | None = Query(None),
-    trip_type: str | None = Query(None, description="OW, RT or CRUISE."),
+    trip_type: str | None = Query(
+        None, description="OW, RT or CRUISE; comma-separated for several, e.g. OW,RT."
+    ),
     days_left: str | None = Query(
         None, description="Comma-separated days before departure, e.g. 0,7,14."
     ),
@@ -541,7 +561,17 @@ def list_cfl_price_points(
         description="Accepted for parity with /airline/price-points; ferry responses carry no availability markers.",
     ),
 ):
-    """Every priced fare on the requested routes, on one capture date, in one currency."""
+    """Every priced fare on the requested routes, each from one capture, in one currency.
+
+    With cap_date, every route is read on that capture; with no date at all,
+    on the newest capture of all. With a cap_date_from / cap_date_to window
+    instead, EACH route is read on the newest capture inside the window that
+    has a fare for it passing every other filter here: route_cap_dates names
+    each route's day and cap_date is the newest of them. That is what a date
+    range means for FJL - most routes are captured only on Mondays, so the
+    window's newest day overall usually has nothing for them - while every
+    route is still drawn from one capture, as a single day would be.
+    """
     _require_fjl(user_identity, user_roles, tenant)
 
     currency = _parse_currency(currency)
@@ -557,9 +587,19 @@ def list_cfl_price_points(
             detail=f"At most {MAX_ROUTES_PER_REQUEST} routes per request",
         )
     cap_date = _parse_date(cap_date, "cap_date")
+    cap_date_from = _parse_date(cap_date_from, "cap_date_from")
+    cap_date_to = _parse_date(cap_date_to, "cap_date_to")
+    if (cap_date_from is None) != (cap_date_to is None):
+        raise HTTPException(
+            status_code=400, detail="cap_date_from and cap_date_to must be given together"
+        )
+    if cap_date_from and cap_date_from > cap_date_to:
+        raise HTTPException(
+            status_code=400, detail="cap_date_from must be on or before cap_date_to"
+        )
     dep_from = _parse_date(dep_from, "dep_from")
     dep_to = _parse_date(dep_to, "dep_to")
-    trip_type = _parse_trip_type(trip_type)
+    trip_types = _parse_trip_types(trip_type)
     days_left_list = _parse_days_left(days_left)
     operator_list = [
         name for name in
@@ -569,58 +609,110 @@ def list_cfl_price_points(
 
     route_labels = [f"{org}-{dst}" for org, dst in market_pairs]
 
-    # Same rule as the grid and the airline endpoint: never query without a
-    # cap_date equality; pin the newest capture when the caller omits one.
-    if not cap_date:
-        cap_date = _latest_date(db, FJL_FARES_VIEW, "cap_date")
-        if cap_date is None:
-            return CflPricePointsResponse(
-                cap_date=None, routes=route_labels, currency=currency, points=[]
-            )
-
-    params: dict = {"cap_date": cap_date, "currency": currency}
-    # Row-constructor IN list, one bound pair per market, as on the airline
-    # side: plain equality on (org, dest) keeps ix_cfl_snap_fjl_history usable.
-    market_terms = []
+    params: dict = {"currency": currency}
     for i, (org, dst) in enumerate(market_pairs):
         params[f"org{i}"] = org
         params[f"dst{i}"] = dst
-        market_terms.append(f"(:org{i}, :dst{i})")
-    clauses = [
-        "cap_date = :cap_date",
-        f"(org, dest) IN ({', '.join(market_terms)})",
-        # Priced rows only. fare is NULLIF(total_fare, 0) in the view, so
-        # this drops closed ('C') and unpriced rows alike.
-        "fare IS NOT NULL",
-        "currency = :currency",
-    ]
+
+    def routes_in(idx: list[int]) -> str:
+        # Row-constructor IN list, one bound pair per market, as on the airline
+        # side: plain equality on (org, dest) keeps ix_cfl_snap_fjl_history usable.
+        return f"(org, dest) IN ({', '.join(f'(:org{i}, :dst{i})' for i in idx)})"
+
+    # What every point needs: priced rows only (fare is NULLIF(total_fare, 0)
+    # in the view, so this drops closed ('C') and unpriced rows alike), in the
+    # requested currency. `optional` is the caller's narrowing.
+    base = ["fare IS NOT NULL", "currency = :currency"]
+    optional: list[str] = []
     if operator_list:
         params["airlines"] = operator_list
-        clauses.append("operator = ANY(:airlines)")
+        optional.append("operator = ANY(:airlines)")
     if dep_from:
         params["dep_from"] = dep_from
-        clauses.append("travel_date >= :dep_from")
+        optional.append("travel_date >= :dep_from")
     if dep_to:
         params["dep_to"] = dep_to
-        clauses.append("travel_date <= :dep_to")
-    if trip_type:
-        params["trip_type"] = trip_type
-        clauses.append("trip_type = :trip_type")
+        optional.append("travel_date <= :dep_to")
+    if trip_types:
+        params["trip_types"] = trip_types
+        optional.append("trip_type = ANY(:trip_types)")
     if days_left_list:
         params["days_left"] = days_left_list
-        clauses.append("days_left = ANY(:days_left)")
+        optional.append("days_left = ANY(:days_left)")
 
     # Cap PER MARKET with the airline formula and its +1 sentinel; see the
     # rationale in airline.py's list_price_points.
     per_route_limit = max(_MIN_PER_ROUTE_POINTS, MAX_PRICE_POINTS // len(market_pairs))
     params["per_route_limit"] = per_route_limit + 1
 
-    inner = _CFL_PRICE_POINT_SQL.format(view=FJL_FARES_VIEW, where=" AND ".join(clauses))
-    sql = text(
-        f"SELECT {_CFL_PRICE_POINT_COLUMNS} FROM ({inner}) q "
-        "WHERE rn <= :per_route_limit ORDER BY market, rn"
-    )
-    rows = db.execute(sql, params).mappings().all()
+    def points_on(day: str, idx: list[int]):
+        """Routes `idx` on capture `day`: every filter, per-market capped."""
+        inner = _CFL_PRICE_POINT_SQL.format(
+            view=FJL_FARES_VIEW,
+            where=" AND ".join(["cap_date = :cap_date", routes_in(idx), *base, *optional]),
+        )
+        sql = text(
+            f"SELECT {_CFL_PRICE_POINT_COLUMNS} FROM ({inner}) q "
+            "WHERE rn <= :per_route_limit ORDER BY market, rn"
+        )
+        return db.execute(sql, {**params, "cap_date": day}).mappings().all()
+
+    def newest_day(i: int, narrowed: bool, below: str | None = None) -> str | None:
+        """Newest capture in the window (or before `below`) with a fare for route i."""
+        where = [routes_in([i]), *base, *(optional if narrowed else [])]
+        bounds = "cap_date >= :cap_from AND " + ("cap_date < :below" if below else "cap_date <= :cap_to")
+        found = db.execute(
+            text(f"SELECT MAX(cap_date) FROM {FJL_FARES_VIEW} WHERE {bounds} AND {' AND '.join(where)}"),
+            {**params, "cap_from": cap_date_from, "cap_to": cap_date_to, "below": below},
+        ).scalar()
+        return found.isoformat() if found is not None else None
+
+    window = not cap_date and cap_date_from is not None
+    route_days: dict[str, str] = {}
+    if window:
+        # Window form (see the docstring). Each route is resolved on its own -
+        # a Monday-only route and a daily one share no newest day - and each is
+        # still drawn from ONE capture, so every query keeps a cap_date
+        # equality. Picked without the optional filters first: with them in the
+        # MAX, the planner (no statistics for the view's computed currency /
+        # trip_type / operator) gives up the index scan that stops at the first
+        # hit and sums the whole window - 2 s on prod for 30 days with a trip
+        # type, against under 20 ms without. Only a route the optional filters
+        # leave empty on that day is searched again, with them, before it.
+        picks: dict[int, str] = {}
+        for i in range(len(market_pairs)):
+            day = newest_day(i, narrowed=False)
+            if day is not None:
+                picks[i] = day
+        rows = []
+        for day in sorted(set(picks.values()), reverse=True):
+            rows.extend(points_on(day, [i for i, d in picks.items() if d == day]))
+        if optional:
+            served = {row["market"] for row in rows}
+            retry: dict[int, str] = {}
+            for i, day in picks.items():
+                if route_labels[i] not in served:
+                    earlier = newest_day(i, narrowed=True, below=day)
+                    if earlier is not None:
+                        retry[i] = earlier
+            for day in sorted(set(retry.values()), reverse=True):
+                rows.extend(points_on(day, [i for i, d in retry.items() if d == day]))
+        # Each market came from exactly one query, already in rn order; a
+        # stable sort restores the single-query ordering (market, rn).
+        rows.sort(key=lambda row: row["market"])
+        for row in rows:
+            route_days[row["market"]] = row["cap_date"].isoformat()
+        cap_date = max(route_days.values()) if route_days else None
+    else:
+        # Same rule as the grid and the airline endpoint: never query without
+        # a cap_date equality; pin the newest capture when the caller omits one.
+        if not cap_date:
+            cap_date = _latest_date(db, FJL_FARES_VIEW, "cap_date")
+            if cap_date is None:
+                return CflPricePointsResponse(
+                    cap_date=None, routes=route_labels, currency=currency, points=[]
+                )
+        rows = points_on(cap_date, list(range(len(market_pairs))))
 
     # Any market that produced the sentinel row had more fares than we drew.
     per_market: dict[str, int] = {}
@@ -646,6 +738,7 @@ def list_cfl_price_points(
         points=points,
         no_fare_days=[],
         availability_suppressed=False,
+        route_cap_dates=route_days,
     )
 
 

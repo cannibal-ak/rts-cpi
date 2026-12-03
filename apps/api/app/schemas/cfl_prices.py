@@ -24,6 +24,7 @@ How the airline fields are filled for a sailing (routers/cfl.py):
     base_fare / tax / yq / yr / tot_fare   fare - taxes / taxes / 0 / 0 / fare
 """
 
+from datetime import date
 from typing import Optional
 
 from app.schemas.airline import PricePointOut, PricePointsResponse
@@ -65,3 +66,8 @@ class CflPricePointsResponse(PricePointsResponse):
     # list declared as PricePointOut would be dumped as PricePointOut and
     # silently drop them.
     points: list[CflPricePointOut] = []
+    # Window requests only (cap_date_from / cap_date_to): the capture each
+    # route was drawn from, "ORG-DST" -> day, for the routes that returned
+    # points. Routes are resolved independently, so one response can mix
+    # days; cap_date is then the newest of them. Empty for a single day.
+    route_cap_dates: dict[str, date] = {}

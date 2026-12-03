@@ -24,7 +24,7 @@ import { useCarrierColorTable } from '../tenantCarrierColors';
 import { FULL_DEP_RANGE, FULL_DURATION_RANGE, isNarrowed, type Range } from './PriceChartFilters';
 import { useBrandedChrome } from '../tenantChrome';
 import { api } from '../../../api';
-import type { CflPricePoint, PricePoint, PricePointsResponse, NoFareDay } from '../../../api/client';
+import type { CflPricePoint, CflPricePointsResponse, PricePoint, PricePointsResponse, NoFareDay } from '../../../api/client';
 
 /** The cfl endpoints serve one tenant. Sent explicitly, as CflCpiPage does:
  *  an FJL user may send it and the platform admin must. */
@@ -70,6 +70,14 @@ interface LatestPricesPanelProps {
    * one day actually plotted.
    */
   showCapDate?: boolean;
+  /**
+   * Ferry only, in range mode: the header's window itself. The cfl endpoint
+   * then plots the newest capture INSIDE it that has fares for this query, and
+   * the context strip names that day. FJL captures most routes only on
+   * Mondays, so the window's newest day overall (capDate) usually has nothing
+   * for them. Omitted, capDate rules as before.
+   */
+  captureWindow?: { from: string; to: string };
   /** Remaining filter-bar selections, all multi-value. */
   stops: number[];
   fltNums: string[];
@@ -246,12 +254,16 @@ function FloatingCard({ pos, boundsRef, onMoveEnd, onRaise, children }: {
  * the full flight detail behind that price, and several stay open at once.
  */
 export default function LatestPricesPanel({
-  routes, capDate, noCaptureInRange = false, showCapDate = false,
+  routes, capDate, noCaptureInRange = false, showCapDate = false, captureWindow,
   stops, fltNums, daysLeft, tripTypes, depTime, duration, routeOptions, active,
   ferryCurrency, durationFull = FULL_DURATION_RANGE,
 }: LatestPricesPanelProps) {
   const { brandInk, BANNER_BG } = useBrandedChrome();
   const isFerry = ferryCurrency !== undefined;
+  // Strings, not the object: the page builds a new one every render.
+  const windowFrom = isFerry ? captureWindow?.from : undefined;
+  const windowTo = isFerry ? captureWindow?.to : undefined;
+  const byWindow = !!(windowFrom && windowTo);
 
   const theme = useTheme();
   const hostRef = useRef<HTMLDivElement | null>(null);
@@ -268,6 +280,19 @@ export default function LatestPricesPanel({
   // The server's own suppression flag: set when a stops/flt_num param made it
   // withhold no_fare_days. The client-side equivalent is derived below.
   const [availabilitySuppressed, setAvailabilitySuppressed] = useState(false);
+  // The capture day the server actually plotted. With a window it is the
+  // server's pick, which capDate cannot predict — and per route: each route is
+  // drawn from its own newest capture in the window (servedRouteDays), and
+  // servedCapDate is the newest of them.
+  const [servedCapDate, setServedCapDate] = useState<string | null>(null);
+  const [servedRouteDays, setServedRouteDays] = useState<Record<string, string>>({});
+  // The served day(s), changed only when a response lands: what the zoom
+  // window belongs to (see viewScope). A new window serving the same day(s)
+  // keeps the zoom; a loading one does not reset it early.
+  const [scopeDay, setScopeDay] = useState('');
+  // What the open cards describe: the query minus the capture window, plus
+  // the day(s) served. Cards close only when that changes.
+  const pinScopeRef = useRef<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [pinned, setPinned] = useState<PricePoint[]>([]);
@@ -299,6 +324,12 @@ export default function LatestPricesPanel({
   const singleStop = stops.length === 1 ? stops[0] : undefined;
   const singleFltNum = fltNums.length === 1 ? fltNums[0] : undefined;
   const singleTripType = tripTypes.length === 1 ? tripTypes[0] : undefined;
+  // Ferry: EVERY Days Left and Trip Type selection goes to the server as well,
+  // so a date range picks each route's day on what will actually be plotted
+  // (the cfl endpoint takes both as CSV). The refinement below re-applies
+  // them, which changes nothing.
+  const ferryTripKey = isFerry ? tripTypes.join(',') : '';
+  const ferryDaysKey = isFerry ? daysLeft.join(',') : '';
 
   // ── Data ────────────────────────────────────────────────────────────
   useEffect(() => {
@@ -306,9 +337,12 @@ export default function LatestPricesPanel({
       setFetched([]);
       setPinned([]);
       setCardPos({});
+      pinScopeRef.current = null;
       setTruncatedRoutes([]);
       setNoFareDays([]);
       setAvailabilitySuppressed(false);
+      setServedCapDate(null);
+      setServedRouteDays({});
       // A leftover error from the previous query would sit above the
       // no-capture empty state and blame the wrong thing — and a fetch this
       // bail-out just aborted skips its own finally, which would leave the
@@ -320,6 +354,8 @@ export default function LatestPricesPanel({
     const controller = new AbortController();
     setLoading(true);
     setError(null);
+    // Until this query answers, the previous capture day is not what is coming.
+    setServedCapDate(null);
     // Ferry: the cfl twin of the airline endpoint, pinned to ONE currency. No
     // include_availability (ferries have no sold-out / not-on-sale markers)
     // and no stops / flight number (ferries have neither). Same response
@@ -330,8 +366,11 @@ export default function LatestPricesPanel({
           tenant: CFL_TENANT,
           routes: routesKey,
           currency: ferryCurrency,
-          ...(capDate ? { cap_date: capDate } : {}),
-          ...(singleTripType ? { trip_type: singleTripType } : {}),
+          ...(byWindow
+            ? { cap_date_from: windowFrom, cap_date_to: windowTo }
+            : capDate ? { cap_date: capDate } : {}),
+          ...(ferryTripKey ? { trip_type: ferryTripKey } : {}),
+          ...(ferryDaysKey ? { days_left: ferryDaysKey } : {}),
         },
         { signal: controller.signal },
       )
@@ -349,16 +388,29 @@ export default function LatestPricesPanel({
       );
     request
       .then(res => {
+        const routeDays = isFerry
+          ? ((res as unknown as CflPricePointsResponse).route_cap_dates ?? {})
+          : {};
+        const served = Object.keys(routeDays).length ? JSON.stringify(routeDays) : (res.cap_date ?? '');
         setFetched(res.points);
         setCurrency(res.currency);
+        setServedCapDate(res.cap_date ?? null);
+        setServedRouteDays(routeDays);
+        setScopeDay(served);
         setTruncatedRoutes(res.truncated_routes ?? []);
         setNoFareDays(res.no_fare_days ?? []);
         setAvailabilitySuppressed(res.availability_suppressed ?? false);
         // A card describes a fare from the previous query; keeping it open
-        // across a route or date change would annotate a point that is no
-        // longer on the chart.
-        setPinned([]);
-        setCardPos({});
+        // across a route, filter or date change would annotate a point that
+        // is no longer on the chart. A new capture WINDOW that serves the same
+        // day(s) is the same chart, so its cards stay.
+        const pinScope = [routesKey, ferryCurrency ?? '', singleStop ?? '', singleFltNum ?? '',
+          singleTripType ?? '', ferryTripKey, ferryDaysKey, served].join('|');
+        if (pinScopeRef.current !== pinScope) {
+          setPinned([]);
+          setCardPos({});
+        }
+        pinScopeRef.current = pinScope;
       })
       .catch(err => {
         if (controller.signal.aborted) return;
@@ -367,12 +419,15 @@ export default function LatestPricesPanel({
         setFetched([]);
         setNoFareDays([]);
         setAvailabilitySuppressed(false);
+        setServedCapDate(null);
+        setServedRouteDays({});
       })
       .finally(() => {
         if (!controller.signal.aborted) setLoading(false);
       });
     return () => controller.abort();
-  }, [routesKey, capDate, singleStop, singleFltNum, singleTripType, noCaptureInRange, isFerry, ferryCurrency]);
+  }, [routesKey, capDate, byWindow, windowFrom, windowTo, singleStop, singleFltNum, singleTripType,
+    ferryTripKey, ferryDaysKey, noCaptureInRange, isFerry, ferryCurrency]);
 
   // ── Client-side refinement ──────────────────────────────────────────
   const depNarrowed = isNarrowed(depTime, FULL_DEP_RANGE);
@@ -739,8 +794,22 @@ export default function LatestPricesPanel({
   // capture day. Within it, a rebuilt option (a filter, the theme) carries
   // them over; a new query starts from the full range.
   // A ferry currency is part of the query too: other prices, other extent.
-  const viewScope = `${routesKey}|${capDate ?? ''}${isFerry ? `|${ferryCurrency}` : ''}`;
+  // With a ferry capture window the day(s) plotted are the server's pick, so
+  // the scope is what it served (scopeDay) rather than the window: a new
+  // window serving the same day(s) keeps the zoom.
+  const viewScope = `${routesKey}|${byWindow ? scopeDay : (capDate ?? '')}${isFerry ? `|${ferryCurrency}` : ''}`;
   const viewScopeRef = useRef<string | null>(null);
+
+  // The capture day(s) the strip names. With a window only the server knows
+  // them, and there are none when nothing in the window matched — never guess
+  // capDate. Routes can come from different days (a Monday-only route beside a
+  // daily one), so the strip then gives the span and the tooltip each route.
+  const shownCapDate = byWindow ? servedCapDate : (servedCapDate ?? capDate);
+  const routeDayEntries = byWindow ? Object.entries(servedRouteDays) : [];
+  const servedDays = [...new Set(routeDayEntries.map(([, day]) => day))].sort();
+  const capDateLabel = servedDays.length > 1
+    ? `captures ${servedDays[0]} … ${servedDays[servedDays.length - 1]}`
+    : `capture ${shownCapDate}`;
 
   useEffect(() => {
     const chart = chartRef.current;
@@ -824,13 +893,24 @@ export default function LatestPricesPanel({
             />
           </Tooltip>
         ))}
-        {showCapDate && capDate && (
-          <Tooltip title="The capture day the plotted fares come from — the newest one inside the selected date range. This chart shows one capture at a time.">
+        {showCapDate && shownCapDate && (
+          <Tooltip title={byWindow ? (
+            <Box component="span" sx={{ display: 'block' }}>
+              Each route is plotted from the newest capture inside the selected date
+              range that has fares for it — some routes are only captured on certain
+              days. Every route shows one capture.
+              {routeDayEntries.map(([market, day]) => (
+                <Box component="span" key={market} sx={{ display: 'block', mt: 0.5 }}>
+                  {market.replace('-', ' → ')}: {day}
+                </Box>
+              ))}
+            </Box>
+          ) : 'The capture day the plotted fares come from — the newest one inside the selected date range. This chart shows one capture at a time.'}>
             <Chip
               size="small"
               variant="outlined"
               icon={<EventAvailable sx={{ fontSize: 14 }} />}
-              label={`capture ${capDate}`}
+              label={capDateLabel}
               sx={{ height: 20, fontSize: 11 }}
             />
           </Tooltip>
@@ -938,7 +1018,9 @@ export default function LatestPricesPanel({
               // every cruise is sold in a single currency, so "widen the
               // filters" alone would send the user looking in the wrong place.
               description={isFerry
-                ? `Nothing was observed for these routes in ${ferryCurrency} on the selected capture date, or the other filters have excluded everything. Some routes are only captured on certain days, and each currency is a different point of sale — the cruises are sold in one currency only. Try another capture date or currency, or widen the filters.`
+                ? byWindow
+                  ? `Nothing was observed for these routes in ${ferryCurrency} on any capture day in the selected date range, or the other filters have excluded everything. Some routes are only captured on certain days, and each currency is a different point of sale — the cruises are sold in one currency only. Try a wider date range or another currency, or widen the filters.`
+                  : `Nothing was observed for these routes in ${ferryCurrency} on the selected capture date, or the other filters have excluded everything. Some routes are only captured on certain days, and each currency is a different point of sale — the cruises are sold in one currency only. Try another capture date or currency, or widen the filters.`
                 : 'Nothing was observed for these routes on the selected capture date, or the other filters have excluded everything. Try widening them.'}
             />
           </Box>
