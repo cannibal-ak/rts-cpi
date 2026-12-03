@@ -34,6 +34,13 @@ const BASE = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000';
 // Access token is stored here and managed by AuthContext
 let _accessToken: string | null = null;
 
+
+/** PROD ONLY: Superset section tabs not offered, per app dashboard id.
+ *  "3" = FJL (prod dash 9): TAB-fjlNav4 Pricing Recommendations, TAB-fjlNav5 More. */
+export const PROD_HIDDEN_DASHBOARD_TABS: Record<string, string[]> = {
+  '3': ['TAB-fjlNav4', 'TAB-fjlNav5'],
+};
+
 export function setHttpClientAccessToken(token: string | null) {
   _accessToken = token;
 }
@@ -664,10 +671,17 @@ export const httpClient: CpiApiClient = {
         params,
       );
     },
+    // PROD ONLY (owner decision 2026-12-03): FJL's Pricing Recommendations
+    // and More sections stay on dev but are not offered on production. The
+    // Superset dashboard is untouched; the sections are just left out of the
+    // tab bar and the sidebar, which both read this call.
     getDashboardTabs: (dashboardId: string) =>
       get<DashboardTabsResponse>(
         `/api/v1/superset/dashboards/${encodeURIComponent(dashboardId)}/tabs`,
-      ),
+      ).then(res => {
+        const hidden = PROD_HIDDEN_DASHBOARD_TABS[dashboardId];
+        return hidden ? { ...res, tabs: res.tabs.filter(t => !hidden.includes(t.id)) } : res;
+      }),
     mintDashboardPermalink: (
       dashboardId: string,
       { activeTab, selections }: { activeTab?: string; selections?: DashboardFilterSelections },

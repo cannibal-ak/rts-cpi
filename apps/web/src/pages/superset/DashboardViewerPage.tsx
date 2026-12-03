@@ -28,6 +28,7 @@ import KPIRow from '../../components/dashboard/KPIRow';
 import CapDateChip from '../../components/dashboard/CapDateChip';
 import { getTenantChrome } from '../../components/dashboard/tenantChrome';
 import WinairTopFilterBar from '../../components/dashboard/winair/WinairTopFilterBar';
+import { PROD_HIDDEN_DASHBOARD_TABS } from '../../api/httpClient';
 import LatestPricesPanel from '../../components/dashboard/winair/LatestPricesPanel';
 import WinairTabBar, { PRICES_TAB, DASHBOARD_TAB } from '../../components/dashboard/winair/WinairTabBar';
 import TimeRangeFilter, {
@@ -393,7 +394,11 @@ export default function DashboardViewerPage() {
   // URL once, so the tab travels as a minted permalink_key instead. Both the
   // key and the tab live in refs because the embed effect reads them
   // synchronously while building dashboardUiConfig.
-  const tabParam = searchParams.get('tab');
+  // A section hidden on prod (PROD_HIDDEN_DASHBOARD_TABS) is dropped here, so
+  // an old ?tab= link to it opens Latest Prices instead.
+  const rawTabParam = searchParams.get('tab');
+  const tabParam = rawTabParam && (PROD_HIDDEN_DASHBOARD_TABS[id ?? ''] ?? []).includes(rawTabParam)
+    ? null : rawTabParam;
   // WinAir's bar always has a selection. No ?tab= means Latest Prices, which
   // is CPI-rendered and must never be sent to Superset as a tab id.
   const activeTab = isWinair ? (tabParam ?? PRICES_TAB) : null;
