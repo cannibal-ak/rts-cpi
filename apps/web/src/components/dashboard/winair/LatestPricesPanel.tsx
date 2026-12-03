@@ -879,8 +879,8 @@ export default function LatestPricesPanel({
             key={m}
             title={defaultRoute
               ? (isFerry
-                ? 'No route selected — showing the default route. Pick Route (O&D) above to change or add routes.'
-                : 'No route selected — showing the first one. Pick Route (O&D) above to change or add routes.')
+                ? 'No route selected — showing the default route. Pick Route (O&D) above to change the route.'
+                : 'No route selected — showing the first one. Pick Route (O&D) above to change the route.')
               : ''}
           >
             <Chip
