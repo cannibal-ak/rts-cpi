@@ -483,3 +483,82 @@ chip and the NOK/DKK/EUR chip replace the old date/currency row.
    The view, indexes and dash 9 are additive and can stay, or be removed with
    `DROP INDEX CONCURRENTLY ix_cfl_snap_fjl_history; DROP VIEW vw_cfl_fjl_fares;`
    and `fjl_dash10_provision.py --revert`.
+
+## 12. Date range fix (2026-12-03)
+
+Owner report: "the date range filter is not working properly". Reproduced in a
+browser on dev and confirmed by four read-only audits (prod + dev chart matrix,
+frontend flow, Superset definitions). The RLS plumbing itself was fine: every
+FJL chart honours the window on both envs. What was broken:
+
+1. **The picker** (shared by every tenant). DateFilterToggle committed each
+   change of the native From/To inputs at once. Chrome emits `''` for a
+   half-cleared date and `0002-..`, `0020-..`, `0202-..` while a year is typed,
+   so one typed date re-embedded the dashboard ~6 times; `''` minted an
+   UNSCOPED token (all capture dates, chip "—"); From > To got HTTP 400 and the
+   whole dashboard became "Backend error: API 400 ...".
+   Fix: From/To edit a draft; **Apply** (or Enter) commits it only when
+   `customRangeProblem()` passes (both dates complete with a year >= 2000,
+   From <= To, at least one capture inside - ends may reach past the captured
+   span, as presets do on a young tenant); an always-mounted live message says
+   why not, or "Press Apply"; min/max on the inputs are advisory; rows wrap so
+   Apply stays reachable at phone width; focus returns to To after Apply; a
+   click outside the popover applies a valid draft, Escape cancels. Presets and
+   the Single/Range toggle still apply at once (and seed the inputs in the same
+   event); "Custom range" is UI-only and shows while edits are pending; a preset
+   label needs the applied range to end at the newest capture. Backstop in
+   `handleDateFilterChange`: incomplete/reversed ranges and no-op re-picks never
+   reach the embed.
+2. **Page-load race** (shared). A section opened straight away (reload, `?tab=`
+   link, dashboard switch) could mint its guest token before /available-dates
+   answered (~1.3 s on prod) - no cap_date, all captures, under a chip naming
+   one day - and nothing re-embedded. Dev logs: 23 of 79 FJL guest-token calls
+   in 72 h had no date. Fix: the embed effect waits for this dashboard's dates
+   (`datesReadyForRef` / `embedAwaitingDatesRef`) and the dates effect re-runs
+   it through its own counter (`datesArrived`, so Chart view is not reloaded).
+   ALT's KPI row now reads the newest capture inside a range (`pricesCapDate`),
+   not the raw range end.
+3. **Latest Prices on a range (FJL)**: the panel pinned the window's newest day,
+   which for 9 of FJL's 13 NOK routes (captured on Mondays only) has no fares.
+   `/api/v1/cfl/price-points` now takes `cap_date_from`/`cap_date_to` and
+   resolves EACH route on its own: the newest capture in the window with fares
+   for that route + currency (one indexed MAX per route, < 20 ms on prod), its
+   points read on that day; only a route the optional filters (trip types,
+   operators, days left, departure window) leave empty is searched again, with
+   them, before that day (a filtered MAX can cost up to 2 s on prod, so it is
+   never the first step). `route_cap_dates` names each route's day, `cap_date`
+   is the newest; `trip_type` accepts CSV. The panel sends the window, every
+   trip type and days left, shows "capture D" or "captures A ... B" (per-route
+   tooltip), and keeps pinned cards and zoom when only the window changes.
+   Airline tenants unchanged.
+4. **Charts ignoring the chip** (not FJL): datasets added by the 2026-09-01
+   parity work were never put in `TENANT_CAPDATE_ONLY_TABLES` - every PW chart
+   (ds51-55, slices 136-147), JY slices 148-150 (ds56-58) and WM slice 110
+   (ds38) summed every capture whatever the date. All nine listed; verified
+   with real tokens and all 37 charts on dashboards 3/1/6 (HTTP 200, scoped to
+   one capture). PW velocity exists for fewer days than fares (prod 318 of
+   438, every recent day has it), so on an old fare-only day that chart is now
+   empty, as JY's already is. Guarded by `tests/routers/test_capdate_rls_coverage.py`.
+
+**Not changed (owner decision):** a range still means "every capture in the
+window" in the Superset sections (same design as WinAir; far more visible on
+FJL's daily captures): the Pricing Recommendations table repeats each sailing
+once per capture and stops at 500 rows, Summary / Fare Count count rows per
+capture, the 500-row Avg / Min-Max tables drop rows, the travel-date axis label
+has no year, and Fare Trend by Cap Date is one point per line on a single day.
+
+**Dev:** live 2026-12-03 (Vite HMR + uvicorn reload). PROD: live 2026-12-03 06:48 UTC (12:18 IST) as deploy/daterange-fix-20261203 @ c5f0b11 (one cherry-pick of 9c80af3 onto 2b60152; prod-only code intact). Images: api 0a7c2979 (overlay, pip identical), web 09ca0eb8 (index-CHPPPcXZ.js); rollback tags cpi-api:rollback-daterange-20261203 (9a10b257) and cpi-web:rollback-daterange-20261203 (5164374d). Verified on prod: every tenant dashboard dataset now carries the date rule (PW 51-55, JY 56-58, WM 38 added; FJL/ALT/DA/5L unchanged); Latest Prices Bergen-Hirtshals Last 7 days -> Monday 2026-11-30, 468 fares (single day 2026-12-02: 0); PW charts that summed 438 captures (10-165 s each) are now scoped to one day.
+
+**Review:** two independent review rounds (frontend logic, Latest Prices
+contract, other tenants; then a behaviour harness + API/perf re-check). Every
+confirmed finding was fixed before prod. Dev commit 9c80af3 (10 files); tests:
+148 API tests pass on both trees, `tsc` 13 baseline errors on both.
+
+**Rollback:** the change is code-only (no migration, no Superset or DB object
+touched). Dev: `git revert 9c80af3`. Prod:
+`docker tag cpi-api:rollback-daterange-20261203 cpi-api:latest` and
+`docker tag cpi-web:rollback-daterange-20261203 cpi-web:latest`, plain
+`git checkout deploy/fjl-winair-20261202`, then
+`docker compose -p cpi --env-file .env.prod -f docker-compose.prod.yml up -d --no-deps api web worker beat`.
+The old API ignores the new optional query params, so the order does not
+matter.
