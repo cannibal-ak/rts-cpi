@@ -124,6 +124,14 @@ const FJL_DEFAULT_ROUTE = 'Kristiansand → Hirtshals';
 
 const FJL_CURRENCY_MENU_ID = 'cpi-fjl-currency-menu';
 
+/** Same scope: same mode and the same day(s). Fields of the other mode are ignored. */
+function sameDateFilter(a: DashboardDateFilter, b: DashboardDateFilter): boolean {
+  if (a.mode !== b.mode) return false;
+  return a.mode === 'single'
+    ? a.capDateEq === b.capDateEq
+    : a.capDateFrom === b.capDateFrom && a.capDateTo === b.capDateTo;
+}
+
 /**
  * FJL's currency scope, as a header chip beside the Cap date chip (decision
  * D6). Same shape and fill as CapDateChip — filled, clickable, chevron — since
@@ -603,12 +611,30 @@ export default function DashboardViewerPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id]);
 
+  // ── Embeds wait for this dashboard's capture dates ──
+  // The embed mints its guest token from dateFilterRef. Until /available-dates
+  // has answered, that holds no day, and a token minted then carries NO
+  // cap_date clause: every capture date aggregated, under a chip that already
+  // names one day — and nothing re-embedded once the day arrived. Reachable
+  // whenever a Superset section loads straight away (a reload or a link with
+  // ?tab=, a dashboard switch) and /available-dates is slow (~1.3 s on prod).
+  // So the embed effect holds off until the dates are in, and the dates effect
+  // then pays the embed it held.
+  const datesReadyForRef = useRef<string | null>(null);   // dashboard id whose dates are in
+  const embedAwaitingDatesRef = useRef(false);
+  // Re-runs the held embed. Its own counter rather than refreshKey, which the
+  // Chart-view iframe is keyed on too and would reload for nothing.
+  const [datesArrived, setDatesArrived] = useState(0);
+
   // ── Load available cap_date values for this dashboard ──
   // Resets to default single-day mode whenever the dashboard changes, then
   // anchors on the most recent date once /available-dates resolves.
+  // Declared before the embed effect on purpose: on a dashboard change it
+  // clears datesReadyForRef before the embed effect checks it.
   useEffect(() => {
     if (!id) return;
     let cancelled = false;
+    datesReadyForRef.current = null;
     setDatesLoading(true);
     setAvailableDates([]);
     setDateFilter({ mode: 'single' });
@@ -624,12 +650,34 @@ export default function DashboardViewerPage() {
       .catch(err => {
         if (!cancelled) console.error('[DateFilter] available-dates failed:', err);
       })
-      .finally(() => { if (!cancelled) setDatesLoading(false); });
+      .finally(() => {
+        if (cancelled) return;
+        setDatesLoading(false);
+        // Dates in (or failed — an undated embed beats none at all). The
+        // default day was set above, and the effect that copies it into
+        // dateFilterRef runs before the embed effect this re-runs.
+        datesReadyForRef.current = id;
+        if (embedAwaitingDatesRef.current) {
+          embedAwaitingDatesRef.current = false;
+          setDatesArrived(n => n + 1);
+        }
+      });
     return () => { cancelled = true; };
   }, [id]);
 
   const handleDateFilterChange = (next: DashboardDateFilter) => {
+    // Backstop for DateFilterToggle, which no longer emits either case: a
+    // range missing an end would mint an UNSCOPED guest token (every capture
+    // date, while the chip reads "—"), and a reversed one is refused by the
+    // API, which blanks the whole dashboard.
+    if (next.mode === 'range'
+        && (!next.capDateFrom || !next.capDateTo || next.capDateFrom > next.capDateTo)) return;
+    // Re-picking what is already applied must not re-run every chart.
+    if (sameDateFilter(next, dateFilterRef.current)) return;
     setDateFilter(next);
+    // Written now rather than by the effect after render (the currency chip
+    // does the same), so an embed that starts before then asks for this date.
+    dateFilterRef.current = next;
     // On Latest Prices the iframe is hidden and the panel refetches on its own
     // capDate prop, so a re-embed here would re-run every chart out of sight.
     // fetchGuestToken reads dateFilterRef, so a deferred embed still picks up
@@ -844,6 +892,14 @@ export default function DashboardViewerPage() {
       setIsLoading(false);
       return;
     }
+    // Not before this dashboard's capture dates are in (see datesReadyForRef):
+    // the dates effect re-runs this once they are.
+    if (datesReadyForRef.current !== id) {
+      embedAwaitingDatesRef.current = true;
+      setIsLoading(true);
+      return;
+    }
+    embedAwaitingDatesRef.current = false;
     embedOwedRef.current = false;
     // Nothing else ever clears it, so a retry that succeeds would otherwise
     // sit under the previous attempt's message.
@@ -991,7 +1047,7 @@ export default function DashboardViewerPage() {
     embed();
 
     return () => { disposed = true; clearTimeout(loadedTimer); unmount?.(); host.remove(); };
-  }, [id, refreshKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [id, refreshKey, datesArrived]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const LoadingIcon = meta?.isAirline ? Flight : DirectionsBoat;
   const loadingLabel = meta?.isAirline ? 'Loading Airline Analytics...' : 'Preparing Maritime Insights...';
@@ -1295,8 +1351,9 @@ export default function DashboardViewerPage() {
             so the values and their drill-downs share a single source of truth
             and respond to the Cap Date picker above. The KPI set is
             per-airline (see KPIRow).
-            cap_date: single-day uses the picked day; range uses the window's
-            end (most recent) day, since the KPI queries are single-day.
+            cap_date: single-day uses the picked day; range uses the newest
+            CAPTURE inside the window (pricesCapDate), since the KPI queries
+            are single-day — the raw window end may be a day with no data.
             currency: only meaningful for FJL; ALT ignores it server-side.
             WM is deliberately excluded — WinAir's page leads with the global
             filter bar and the dashboard's own charts, with no KPI strip — and
@@ -1306,7 +1363,7 @@ export default function DashboardViewerPage() {
         {meta && KPI_ROW_TENANTS.includes(meta.tenant) && (
           <KPIRow
             airlineCode={meta.tenant}
-            capDate={(dateFilter.mode === 'single' ? dateFilter.capDateEq : dateFilter.capDateTo) ?? ''}
+            capDate={pricesCapDate ?? ''}
             currency={meta.tenant === 'FJL' ? fjlCurrency : undefined}
           />
         )}
@@ -1393,6 +1450,13 @@ export default function DashboardViewerPage() {
             // The header chip names a WINDOW in range mode; the chart plots
             // one capture day out of it, so the panel says which.
             showCapDate={dateFilter.mode === 'range'}
+            // FJL hands the API the window itself, which picks the newest
+            // capture inside it that has fares for the route: most FJL routes
+            // are captured only on Mondays, so pricesCapDate (the window's
+            // newest day overall) usually has none for them.
+            captureWindow={isFjl && dateFilter.mode === 'range' && dateFilter.capDateFrom && dateFilter.capDateTo
+              ? { from: dateFilter.capDateFrom, to: dateFilter.capDateTo }
+              : undefined}
             stops={pricesScope.stops}
             fltNums={pricesScope.fltNums}
             daysLeft={pricesScope.daysLeft}

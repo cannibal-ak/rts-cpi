@@ -402,6 +402,10 @@ export interface CflPricePoint extends PricePoint {
 
 export interface CflPricePointsResponse extends Omit<PricePointsResponse, 'points'> {
   points: CflPricePoint[];
+  /** Window requests only: the capture each route was drawn from, "ORG-DST" ->
+   *  YYYY-MM-DD (routes resolve independently; cap_date is the newest). Empty
+   *  for a single day. */
+  route_cap_dates?: Record<string, string>;
 }
 
 export interface CflPricePointsQuery {
@@ -413,11 +417,16 @@ export interface CflPricePointsQuery {
   /** 'NOK' | 'DKK' | 'EUR'. The server defaults to NOK; callers always send it. */
   currency?: string;
   cap_date?: string;
+  /** Window form, sent instead of cap_date for a date range: the API draws each
+   *  route from the newest capture inside [cap_date_from, cap_date_to] that has
+   *  fares for it and the rest of the query (see route_cap_dates). */
+  cap_date_from?: string;
+  cap_date_to?: string;
   /** Comma-separated operator names. */
   airlines?: string;
   dep_from?: string;
   dep_to?: string;
-  /** 'OW' | 'RT' | 'CRUISE'. */
+  /** 'OW' | 'RT' | 'CRUISE'; comma-separated for several. */
   trip_type?: string;
   /** Comma-separated integers. */
   days_left?: string;

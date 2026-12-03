@@ -508,6 +508,142 @@ def test_missing_cap_date_pins_the_newest_capture(api, db_session, fjl_tenant_id
     assert body["currency"] == "NOK"
 
 
+# ── Capture window (a date range on the Latest Prices tab) ──────────────────
+
+def _window(api, start: date, end: date, **params):
+    return api.points(cap_date=None, cap_date_from=start.isoformat(), cap_date_to=end.isoformat(), **params)
+
+
+def test_window_plots_the_newest_capture_with_fares_for_the_route(api, db_session, fjl_tenant_id):
+    """FJL's Monday-only routes: the window's newest day overall has no fares
+    for them, so the window lands on the newest day that does — one capture."""
+    route2 = f"{PORT_B}-{PORT_A}"
+    # Testport A -> B: captured on day 0 (a "Monday") and day 4.
+    _sailing(db_session, fjl_tenant_id)
+    _sailing(db_session, fjl_tenant_id, bump=100, cap_date=CAP_DATE + 4 * DAY,
+             out_dep_time=time(12, 0), out_arr_time=time(14, 25))
+    # Testport B -> A: day 0 only, so day 4 has nothing for it.
+    _sailing(db_session, fjl_tenant_id, org=PORT_B, dest=PORT_A)
+
+    body = _window(api, CAP_DATE, CAP_DATE + 6 * DAY)
+    assert body["cap_date"] == (CAP_DATE + 4 * DAY).isoformat()
+    assert [(p["dep_time"], p["tot_fare"]) for p in body["points"]] == [("12:00", 1510)]
+
+    body = _window(api, CAP_DATE, CAP_DATE + 6 * DAY, routes=route2)
+    assert body["cap_date"] == CAP_DATE.isoformat()
+    assert [(p["market"], p["tot_fare"]) for p in body["points"]] == [(route2, 1410)]
+
+    # A window ending before day 4 lands on day 0.
+    body = _window(api, CAP_DATE, CAP_DATE + 3 * DAY)
+    assert body["cap_date"] == CAP_DATE.isoformat()
+    assert [p["dep_time"] for p in body["points"]] == ["09:00"]
+
+    # From == To on a capture day is that day.
+    one_day = _window(api, CAP_DATE + 4 * DAY, CAP_DATE + 4 * DAY)
+    assert one_day["cap_date"] == (CAP_DATE + 4 * DAY).isoformat()
+    assert one_day["route_cap_dates"] == {ROUTE: (CAP_DATE + 4 * DAY).isoformat()}
+
+    # A single day names no per-route days.
+    assert api.points()["route_cap_dates"] == {}
+
+
+def test_window_resolves_each_route_on_its_own_day(api, db_session, fjl_tenant_id):
+    """A daily route and a Monday-only route in one request: each keeps its
+    own newest day instead of the Monday route vanishing under a shared one."""
+    route2 = f"{PORT_B}-{PORT_A}"
+    _sailing(db_session, fjl_tenant_id)                                     # A->B day 0
+    _sailing(db_session, fjl_tenant_id, bump=100, cap_date=CAP_DATE + 4 * DAY,
+             out_dep_time=time(12, 0), out_arr_time=time(14, 25))           # A->B day 4
+    _sailing(db_session, fjl_tenant_id, org=PORT_B, dest=PORT_A)            # B->A day 0 only
+
+    body = _window(api, CAP_DATE, CAP_DATE + 6 * DAY, routes=f"{ROUTE},{route2}")
+    assert body["route_cap_dates"] == {ROUTE: (CAP_DATE + 4 * DAY).isoformat(),
+                                       route2: CAP_DATE.isoformat()}
+    assert body["cap_date"] == (CAP_DATE + 4 * DAY).isoformat()       # the newest of them
+    assert sorted((p["market"], p["cap_date"], p["tot_fare"]) for p in body["points"]) == [
+        (ROUTE, (CAP_DATE + 4 * DAY).isoformat(), 1510),
+        (route2, CAP_DATE.isoformat(), 1410),
+    ]
+    # Ordered as the single-day query orders: by market.
+    assert [p["market"] for p in body["points"]] == sorted(p["market"] for p in body["points"])
+
+
+def test_window_honours_every_other_filter_when_picking_the_day(api, db_session, fjl_tenant_id):
+    """The day picked must have something the other filters let through."""
+    _seed(db_session, fjl_tenant_id, trip_type="Return", total_fare=2000)               # day 0: RT
+    _seed(db_session, fjl_tenant_id, cap_date=CAP_DATE + 2 * DAY)                       # day 2: OW
+    _seed(db_session, fjl_tenant_id, operator="Color Line", currency="DKK",            # day 3: DKK only
+          cap_date=CAP_DATE + 3 * DAY)
+
+    end = CAP_DATE + 5 * DAY
+    assert _window(api, CAP_DATE, end)["cap_date"] == (CAP_DATE + 2 * DAY).isoformat()
+    assert _window(api, CAP_DATE, end, trip_type="RT")["cap_date"] == CAP_DATE.isoformat()
+    assert _window(api, CAP_DATE, end, trip_type="OW,RT")["cap_date"] == (CAP_DATE + 2 * DAY).isoformat()
+    assert _window(api, CAP_DATE, end, currency="DKK")["cap_date"] == (CAP_DATE + 3 * DAY).isoformat()
+    no_match = _window(api, CAP_DATE, end, airlines="Color Line")
+    assert no_match["cap_date"] is None and no_match["points"] == []
+    assert no_match["route_cap_dates"] == {}
+
+
+def test_window_days_left_and_departure_bounds_move_the_day(api, db_session, fjl_tenant_id):
+    """Days left (sent by the panel) and the departure bounds pick the day too."""
+    _seed(db_session, fjl_tenant_id)                                        # day 0: dbd 10
+    _seed(db_session, fjl_tenant_id, cap_date=CAP_DATE + 2 * DAY)           # day 2: dbd 8
+    end = CAP_DATE + 5 * DAY
+    assert _window(api, CAP_DATE, end)["cap_date"] == (CAP_DATE + 2 * DAY).isoformat()
+    body = _window(api, CAP_DATE, end, days_left="10")
+    assert body["cap_date"] == CAP_DATE.isoformat()
+    assert [p["dbd"] for p in body["points"]] == [10]
+    # dep_from after the only sailing: nothing in the whole window.
+    later = _window(api, CAP_DATE, end, dep_from=(DEP_DATE + DAY).isoformat())
+    assert later["cap_date"] is None and later["points"] == []
+
+
+def test_trip_type_takes_several_values(api, db_session, fjl_tenant_id):
+    _seed(db_session, fjl_tenant_id)                                                  # OW
+    _seed(db_session, fjl_tenant_id, trip_type="Return", total_fare=2000,
+          out_dep_time=time(20, 0), out_arr_time=time(22, 25))                         # RT
+
+    def trips(value):
+        return sorted(p["trip_type"] for p in api.points(trip_type=value)["points"])
+
+    assert trips("OW") == ["OW"]
+    assert trips("OW,RT") == ["OW", "RT"]
+    assert trips(" rt , ow ,RT") == ["OW", "RT"]
+    assert trips("CRUISE") == []
+    api.points(expect=400, trip_type="OW,MULTI")
+
+
+def test_window_with_no_fares_returns_no_capture(api, db_session, fjl_tenant_id):
+    _sailing(db_session, fjl_tenant_id)
+    body = _window(api, CAP_DATE + DAY, CAP_DATE + 9 * DAY)
+    assert body["cap_date"] is None
+    assert body["points"] == []
+    assert body["routes"] == [ROUTE]
+
+
+def test_explicit_cap_date_wins_over_a_window(api, db_session, fjl_tenant_id):
+    _sailing(db_session, fjl_tenant_id)
+    _sailing(db_session, fjl_tenant_id, bump=100, cap_date=CAP_DATE + 4 * DAY)
+    body = api.points(cap_date=CAP_DATE.isoformat(),
+                      cap_date_from=CAP_DATE.isoformat(),
+                      cap_date_to=(CAP_DATE + 6 * DAY).isoformat())
+    assert body["cap_date"] == CAP_DATE.isoformat()
+    assert [p["tot_fare"] for p in body["points"]] == [1410]
+
+
+@pytest.mark.parametrize("params", [
+    {"cap_date_from": "1999-01-01"},                                   # half a window
+    {"cap_date_to": "1999-01-05"},
+    {"cap_date_from": "1999-01-05", "cap_date_to": "1999-01-01"},      # reversed
+    {"cap_date_from": "1999-02-30", "cap_date_to": "1999-03-01"},      # not a date
+    {"cap_date_from": "01-01-1999", "cap_date_to": "1999-03-01"},
+])
+def test_bad_windows_are_400(api, db_session, fjl_tenant_id, params):
+    _sailing(db_session, fjl_tenant_id)
+    api.points(expect=400, cap_date=None, **params)
+
+
 # ── Per-market truncation ────────────────────────────────────────────────────
 
 def test_truncation_is_per_market_with_a_sentinel(api, db_session, fjl_tenant_id, monkeypatch):
@@ -618,4 +754,6 @@ def test_airline_models_are_not_widened():
     assert issubclass(CflPricePointsResponse, PricePointsResponse)
     assert PricePointsResponse.model_fields["points"].annotation == list[PricePointOut]
     assert CflPricePointsResponse.model_fields["points"].annotation == list[CflPricePointOut]
-    assert set(CflPricePointsResponse.model_fields) == set(PricePointsResponse.model_fields)
+    # route_cap_dates (window requests) is ferry-only; the airline response is untouched.
+    assert "route_cap_dates" not in PricePointsResponse.model_fields
+    assert set(CflPricePointsResponse.model_fields) == set(PricePointsResponse.model_fields) | {"route_cap_dates"}

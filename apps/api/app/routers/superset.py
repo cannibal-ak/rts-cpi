@@ -299,10 +299,27 @@ TENANT_CAPDATE_ONLY_TABLES = {
         "jy_all_airlines_fares",
         "jy_velocity_normalized",
         "jy_pricing_recommendations",
+        # Added by the 2026-09-01 parity work (slices 148-150) but never
+        # listed, so those three charts summed every capture whatever the
+        # chip said. Listed 2026-12-03.
+        "jy_all_airlines_fares_availability",
+        "jy_fare_composition",
+        "jy_deployed_capacity",
     ],
     "PW":  [
         "pw_all_carriers_fares",
         "pw_velocity_normalized",
+        # Dashboard 3 was rebuilt on these in the 2026-09-01 parity sync
+        # (slices 136-147); the two names above are used by no chart there,
+        # so until 2026-12-03 no PW chart followed the date chip.
+        "pw_all_airlines_fares",
+        "pw_pricing_recommendations",
+        "pw_all_airlines_fares_availability",
+        "pw_deployed_capacity",
+        # Velocity exists for fewer days than fares (prod 318 of 438; every
+        # recent day has it), so on an old fare-only day this chart is now
+        # empty, as JY's already is - rather than summing every capture.
+        "pw_velocity_canonical",
     ],
     "ALT": [
         "alt_all_airlines_fares",
@@ -314,6 +331,7 @@ TENANT_CAPDATE_ONLY_TABLES = {
         "wm_all_airlines_fares_availability",
         "wm_pricing_recommendations",
         "wm_velocity_normalized",
+        "wm_deployed_capacity",   # slice 110; unlisted until 2026-12-03
     ],
     "DA":  [
         "da_all_airlines_fares",

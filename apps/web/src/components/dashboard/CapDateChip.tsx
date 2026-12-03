@@ -93,6 +93,15 @@ export default function CapDateChip({
     if (open) popoverActions.current?.updatePosition();
   }, [open, value.mode]);
 
+  // A custom range waits for Apply inside the popover (DateFilterToggle), and
+  // closing unmounts it. A click outside therefore applies a valid, changed
+  // range rather than silently dropping what was picked; Escape cancels.
+  const commitRef = useRef<(() => void) | null>(null);
+  const handleClose = (_e: unknown, reason?: 'backdropClick' | 'escapeKeyDown') => {
+    if (reason === 'backdropClick') commitRef.current?.();
+    setAnchorEl(null);
+  };
+
   const unavailable = !loading && availableDates.length === 0;
   const disabled = loading || unavailable;
 
@@ -161,7 +170,7 @@ export default function CapDateChip({
         action={popoverActions}
         open={open}
         anchorEl={anchorEl}
-        onClose={() => setAnchorEl(null)}
+        onClose={handleClose}
         anchorOrigin={{ vertical: 'bottom', horizontal: 'left' }}
         transformOrigin={{ vertical: 'top', horizontal: 'left' }}
         slotProps={{
@@ -195,6 +204,7 @@ export default function CapDateChip({
           disabled={disabled}
           bare
           accent={accent}
+          commitRef={commitRef}
         />
       </Popover>
     </>
