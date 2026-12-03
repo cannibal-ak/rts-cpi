@@ -727,20 +727,21 @@ export default function DashboardViewerPage() {
 
   // In chart view the bar offers only the filters that reach the SELECTED chart
   // — the dashboard's own scope, read from Superset, not a guess.
-  // On the Latest Prices tab Route (O&D) is single-select: the chart reads
-  // one route at a time (owner decision 2026-12-03 — a multi-route chart gave
-  // no usable result). The Superset sections keep their multi-select.
-  const pricesSingleRoute = isWinair && activeTab === PRICES_TAB && !inChartView;
+  // Route (O&D) is single-select in the bar, on every tab and in Chart view
+  // (owner decisions 2026-12-03: first the Latest Prices tab, where a
+  // multi-route chart gave no usable result, then the Superset sections too).
+  // Superset's own native filter stays multi-select; the bar sends one route.
+  const singleRoute = isWinair;
   const barFilters = useMemo(
     () => {
       const base = inChartView
         ? filterConfig.filter(f => filterAppliesTo(f, effectiveSliceId))
         : filterConfig;
-      return pricesSingleRoute
+      return singleRoute
         ? base.map(f => (f.field === 'route' ? { ...f, multi_select: false } : f))
         : base;
     },
-    [filterConfig, inChartView, effectiveSliceId, pricesSingleRoute],
+    [filterConfig, inChartView, effectiveSliceId, singleRoute],
   );
 
   const barPending = inChartView ? (chartPending[effectiveSliceId!] ?? {}) : pendingFilters;
@@ -790,9 +791,8 @@ export default function DashboardViewerPage() {
     const fjlDefault = isFjl ? routeOptions.findIndex(r => r.label.trim() === FJL_DEFAULT_ROUTE) : -1;
 
     return {
-      // ONE route: the filter is single-select on this tab, and a selection
-      // carried over from a Superset section (multi-select there) plots only
-      // its first route — the one the dropdown shows.
+      // ONE route: the bar's Route filter is single-select; the slice is a
+      // backstop so the chart can never plot more than the dropdown shows.
       routes: allValuesOf('route').map(toRoute).filter(notNull).map(r => r.market).slice(0, 1),
       // FJL has no Flight Number or Stops filter (decision D3) — and a ferry
       // has neither — so nothing may reach its query through these.
